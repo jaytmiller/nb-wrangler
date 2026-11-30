@@ -144,6 +144,33 @@ This section defines a dictionary of the git repositories that contain notebooks
 Each entry in `repositories` has the following fields:
 - **url**: The URL of the git repository.
 - **ref**: The git branch, tag, or commit hash to use (defaults to `main`).
+- **ignore**: (Optional, since spec 2.4) A list of *contribution classes* this
+  repository must **not** contribute. Allowed entries: `notebooks`, `code`, `data`.
+  An absent or empty `ignore` collects every class (the historical behavior).
+
+  - `notebooks` — no notebooks from this repo's `selected_notebooks` blocks are
+    collected, and no imports are extracted from them.
+  - `code` — `requirements.txt` files under this repo's selections (including
+    orphan, notebook-less directories) are not collected.
+  - `data` — the repo's root `refdata_dependencies.yaml` is not collected and
+    contributes no install files or environment variables (top-level spec-level
+    `refdata_dependencies` / `environment_vars` sections are unaffected).
+
+  The classes not listed are still collected normally, so a repo can, for
+  example, contribute only data or only packages. The repo is always cloned.
+
+```yaml
+repositories:
+  tike_content:
+    url: https://github.com/spacetelescope/tike_content
+    ref: main
+  legacy_lab:
+    url: https://github.com/spacetelescope/legacy_lab
+    ref: v1.2.3
+    ignore: [notebooks, code] # contributes ONLY its refdata_dependencies.yaml
+```
+
+`ignore` can also be toggled per-repo through `dev_overrides.repositories`.
 
 ### **dev_overrides**
 This optional top-level section allows developers to temporarily override any top-level sections of the spec for development purposes without modifying the core production-ready configuration.

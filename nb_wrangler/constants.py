@@ -6,7 +6,12 @@ from pathlib import Path
 # Version
 __version__ = "0.10.0"
 
-WRANGLER_SPEC_VERSION = 2.3
+WRANGLER_SPEC_VERSION = 2.4
+
+# Contribution classes a repository may declare under
+# `repositories.<name>.ignore` to suppress that class of contribution.
+# Absent or empty `ignore` collects every class (pre-2.4 behavior).
+IGNOREABLE_CONTRIBUTIONS = ["notebooks", "code", "data"]
 
 # Path constants
 HOME = Path(os.environ.get("HOME", "."))

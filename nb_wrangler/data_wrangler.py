@@ -13,6 +13,7 @@ from .pantry import NbwPantrySet
 from .environment import EnvironmentManager
 from .wrangler_mixin import WranglerWorkflowMixin
 from . import utils
+from . import constants
 
 
 class DataWrangler(WranglerConfigurable, WranglerLoggable, WranglerWorkflowMixin):
@@ -42,7 +43,7 @@ class DataWrangler(WranglerConfigurable, WranglerLoggable, WranglerWorkflowMixin
             )
             output_repos = {}
 
-        repo_urls = [repo["url"] for repo in output_repos.values()]
+        repo_urls = self._collect_repo_urls(output_repos)
         data_validator = RefdataValidator.from_repo_urls(
             self.config.repos_dir, repo_urls
         )
@@ -85,6 +86,23 @@ class DataWrangler(WranglerConfigurable, WranglerLoggable, WranglerWorkflowMixin
                 pantry_exports=pantry_exports,
             ),
         )
+
+    def _collect_repo_urls(self, output_repos: dict[str, Any]) -> list[str]:
+        """URLs of output repos whose 'data' contribution is not ignored.
+
+        Repos listing ``data`` in their ``repositories.<name>.ignore`` list
+        contribute no ``refdata_dependencies.yaml`` to the combined data.
+        """
+        urls = []
+        for name, repo in output_repos.items():
+            if "data" in (repo.get("ignore") or []):
+                self.logger.debug(
+                    f"Repo '{name}' ignores the 'data' contribution class; its "
+                    f"{constants.DATA_SPEC_NAME} will not be collected."
+                )
+                continue
+            urls.append(repo["url"])
+        return urls
 
     def get_exports(self) -> Optional[str]:
         """Print out the data environment variables on stdout according to the selected data

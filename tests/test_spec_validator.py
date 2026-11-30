@@ -541,6 +541,70 @@ class TestDevOverridesValidation:
         assert validator.validate() is True
 
 
+class TestRepositoryIgnoreValidation:
+    """Tests for the optional per-repository `ignore` contribution list
+    (spec 2.4): must be a list of known contribution classes."""
+
+    def _spec(self, repo_entry, dev_overrides=None):
+        spec = {
+            "image_spec_header": {
+                "image_name": "t",
+                "kernel_name": "k",
+                "deployment_name": "w",
+                "python_version": "3.12",
+            },
+            "repositories": {"r1": repo_entry},
+            "system": {
+                "spec_version": 2.4,
+                "spi": {"repo": "r"},
+                "nb-wrangler": {"repo": "r"},
+                "date_updated": "x",
+            },
+        }
+        if dev_overrides is not None:
+            spec["dev_overrides"] = dev_overrides
+        return spec
+
+    def test_valid_ignore_list_validates(self, tmp_path):
+        spec = self._spec(
+            {
+                "url": "https://example.com/r.git",
+                "ignore": ["notebooks", "code", "data"],
+            }
+        )
+        validator, _ = _make_bad_validator(
+            tmp_path, spec, sm_kwargs={"repositories": spec["repositories"]}
+        )
+        assert validator.validate() is True
+
+    def test_ignore_not_a_list_rejected(self, tmp_path):
+        spec = self._spec({"url": "https://example.com/r.git", "ignore": "code"})
+        validator, _ = _make_bad_validator(
+            tmp_path, spec, sm_kwargs={"repositories": spec["repositories"]}
+        )
+        assert validator.validate() is False
+
+    def test_unknown_class_in_ignore_rejected(self, tmp_path):
+        spec = self._spec(
+            {"url": "https://example.com/r.git", "ignore": ["requirements"]}
+        )
+        validator, _ = _make_bad_validator(
+            tmp_path, spec, sm_kwargs={"repositories": spec["repositories"]}
+        )
+        assert validator.validate() is False
+
+    def test_ignore_in_dev_overrides_validates(self, tmp_path):
+        # A dev_overrides block overriding `ignore` must pass allow-listing.
+        spec = self._spec(
+            {"url": "https://example.com/r.git"},
+            dev_overrides={"repositories": {"r1": {"ignore": ["data"]}}},
+        )
+        validator, _ = _make_bad_validator(
+            tmp_path, spec, sm_kwargs={"repositories": spec["repositories"]}
+        )
+        assert validator.validate() is True
+
+
 class TestRefdataRemoteDataValidation:
     """Tests that the remote_data field in refdata_dependencies is accepted
     by spec validation (ignored, not processed)."""

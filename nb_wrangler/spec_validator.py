@@ -1,7 +1,11 @@
 """Spec validation logic extracted from SpecManager."""
 
 from .logger import WranglerLoggable
-from .constants import WRANGLER_SPEC_VERSION, VALID_ARCHIVE_FORMATS
+from .constants import (
+    WRANGLER_SPEC_VERSION,
+    VALID_ARCHIVE_FORMATS,
+    IGNOREABLE_CONTRIBUTIONS,
+)
 
 
 class SpecValidator(WranglerLoggable):
@@ -228,7 +232,30 @@ class SpecValidator(WranglerLoggable):
                 no_errors = self.logger.error(
                     f"Missing required 'url' field in repository '{name}'."
                 )
+            if "ignore" in repo:
+                no_errors = (
+                    self._validate_repo_ignore(name, repo["ignore"]) and no_errors
+                )
         return no_errors
+
+    def _validate_repo_ignore(self, name: str, ignore) -> bool:
+        """Validate a repository's optional 'ignore' contribution-class list.
+
+        The value must be a list and every entry must name a known
+        contribution class; an absent ``ignore`` collects every class.
+        """
+        if not isinstance(ignore, list):
+            return self.logger.error(
+                f"Invalid 'ignore' in repository '{name}': must be a list of "
+                f"contribution classes from {IGNOREABLE_CONTRIBUTIONS}."
+            )
+        unknown = [cls for cls in ignore if cls not in IGNOREABLE_CONTRIBUTIONS]
+        if unknown:
+            return self.logger.error(
+                f"Unknown ignored contribution class(s) {unknown} in repository "
+                f"'{name}'; allowed: {IGNOREABLE_CONTRIBUTIONS}."
+            )
+        return True
 
     def _validate_refdata_dependencies_section(self) -> bool:
         """Validate refdata_dependencies section."""

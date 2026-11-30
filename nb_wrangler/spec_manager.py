@@ -95,7 +95,7 @@ def legacy_spec_sha256(source_text: str) -> str:
 
 _OVERRIDES_SCHEMA: dict[str, Any] = {
     "test_environment_vars": None,
-    "repositories": ["url", "ref"],
+    "repositories": ["url", "ref", "ignore"],
     "refdata_dependencies": ["install_files", "other_variables", "remote_data"],
     "environment_vars": None,
     "override_pip_versions": [],
@@ -274,6 +274,15 @@ class SpecManager(
     def dev_overrides_repositories(self) -> dict[str, Any]:
         """Return only the repositories that are defined in dev_overrides."""
         return self._spec.get("dev_overrides", {}).get("repositories") or {}
+
+    def contribution_ignored(self, repo_name: str, kind: str) -> bool:
+        """True when repo ``ignore`` lists contribution class *kind*.
+
+        The ``repositories`` property (dev overrides already merged) is the
+        source of truth; an absent or empty ``ignore`` collects every class,
+        preserving pre-2.4 behavior.
+        """
+        return kind in (self.repositories.get(repo_name, {}).get("ignore") or [])
 
     # ---------------------------- Notebook properties -----------------------
     @property
@@ -1034,7 +1043,7 @@ class SpecManager(
             "shelf_name",
             "manager",
         ],
-        "repositories": ["url", "ref"],
+        "repositories": ["url", "ref", "ignore"],
         # Assets supports two syntaxes:
         # 1) Flat list of dicts with keys repo, ref, source, destination (and optional contents_only).
         #    Example: [{"repo":"...","ref":"main","source":"/a/","destination":"/b"}]
@@ -1174,12 +1183,14 @@ class SpecManager(
     def collect_notebook_paths(self) -> list[dict[str, list[str]]]:
         self._ensure_validated()
         return self._collected_paths(
-            "**/*.ipynb", r"(^|/)\.ipynb_checkpoints(/|/.*-checkpoint\.ipynb$)"
+            "**/*.ipynb",
+            "notebooks",
+            r"(^|/)\.ipynb_checkpoints(/|/.*-checkpoint\.ipynb$)",
         )
 
     def get_requirements_files(self) -> list[dict[str, list[str]]]:
         self._ensure_validated()
-        return self._collected_paths("**/requirements.txt")
+        return self._collected_paths("**/requirements.txt", "code")
 
     def flatten_req_data(self, req_data: list[dict[str, list[str]]]) -> list[str]:
         """Flatten `req_data` from it's selector to contributed files mapping
@@ -1204,12 +1215,15 @@ class SpecManager(
         return combined_file_map
 
     def _collected_paths(
-        self, file_glob: str, extra_excludes=None
+        self, file_glob: str, kind: str, extra_excludes=None
     ) -> list[dict[str, list[str]]]:
         """Process a notebook selection entry, applying include/exclude subdirectory filters.
 
         Args:
             file_glob: A glob pattern to pick candidate files under repo_dir/root_directory.
+            kind: The contribution class being collected ("notebooks" or "code");
+                selection blocks whose repo lists *kind* under its ``ignore``
+                contribute nothing.
             entry: A notebook selection dict with keys like 'repo', 'root_directory',
                 'include_subdirs', and 'exclude_subdirs'.
             repo_dir: The path to the cloned repository directory.
@@ -1223,6 +1237,13 @@ class SpecManager(
         """
         results = []
         for name, entry in self.notebook_selections.items():
+            repo_name = entry["repo"]
+            if self.contribution_ignored(repo_name, kind):
+                self.logger.debug(
+                    f"Skipping selection '{name}': repo '{repo_name}' ignores "
+                    f"contribution class '{kind}'."
+                )
+                continue
             base_path = self._get_repo_dir(name, entry)
             root_directory = entry.get("root_directory", ".")
             if root_directory:
