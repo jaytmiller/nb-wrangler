@@ -282,7 +282,7 @@ Workflows are commands that execute an ordered sequence of steps to accomplish s
 - `--env-activate`: Print a shell snippet (for `eval`/`source`) that activates the spec's environment by absolute path, including any data exports.
 - `--env-deactivate`: Print a shell snippet (for `eval`/`source`) that deactivates the current mamba environment.
 - `--env-compact`: Compact the wrangler installation by deleting package caches.
-- `--env-lock`: Lock the mamba layer — capture the created environment's `@EXPLICIT` package list into the spec (`out.mamba_locks`, keyed by platform) and replay it verbatim (no re-solve) on reinstall for a matching platform. Base environments are not lockable.
+- `--env-lock`: Lock the mamba layer — capture the created environment's `@EXPLICIT` package list into the spec (`out.mamba_locks`, keyed by platform) and replay it verbatim (no re-solve) on reinstall for a matching platform. When not set, curation captures nothing and retires this platform's recorded lock (other platforms keep theirs). Base environments are not lockable.
 - `--env-archive-format`: Override format for environment pack/unpack.
 - `--env-print-name`: Print the environment name for the spec.
 - `--env-kernel-cleanup`: Scans the user's kernel registry for 'dead' kernels (kernels pointing to non-existent environments) and removes them.

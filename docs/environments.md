@@ -214,6 +214,20 @@ also locks on linux, and so on). If no entry matches the current platform, the
 wrangler warns loudly and falls back to today's loose re-solve. A `--dev` run
 always ignores recorded locks (you are editing the inputs on purpose).
 
+**Unlocked is not merely "not locked".** When curation runs *without*
+`--env-lock` and the spec carries a lock for the architecture being curated,
+that entry is **retired** (removed) from `out.mamba_locks`. The reason is that
+the two mechanisms disagree: a lock is a frozen tree that replay prefers over
+the loose spec, but an unlocked curation just resolved and *tested* a loose
+tree. If the lock for this platform survived, a later reinstall would replay
+the frozen (different!) tree and silently discard the loose behavior the
+curator just verified — stale state winning over fresh, tested intent. Other
+platforms' locks stay untouched: they still faithfully describe those
+platforms' environments, and shared-spec portability must survive a solo
+unlocked curation on one machine. When the spec has no lock for this platform
+(or no locks at all), unlocked curation is a true no-op — no capture, no
+pointless save, byte-for-byte stable content.
+
 **Base environments are not lockable.** Specs whose kernel maps to the base
 environment (e.g. `kernel_name: python3`) install into a pre-existing,
 platform-owned environment; there is no wrangler-created tree to freeze, so

@@ -279,7 +279,9 @@ def parse_args():
         help="Lock the mamba layer. During curation, capture the created environment's "
         "@EXPLICIT package list into the spec (out.mamba_locks, keyed by platform). "
         "During reinstall, replay that lock verbatim for a matching platform (no re-solve). "
-        "Base environments are not lockable.",
+        "When NOT set, curation captures nothing and instead retires this platform's "
+        "recorded lock so a stale lock can never override the loose spec; other "
+        "platforms' locks are kept. Base environments are not lockable.",
     )
     env_group.add_argument(
         "--env-compact",

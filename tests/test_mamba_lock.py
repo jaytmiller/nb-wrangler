@@ -5,6 +5,11 @@ created environment under the current platform's subdir and replays it
 verbatim on reinstall for a matching platform.  Base environments are
 explicitly not lockable, --dev ignores recorded locks, and a spec locked
 for other platforms warns loudly when this platform must fall back loose.
+
+The default (no --env-lock) behavior is *not* merely "do not lock": an
+unlocked curation must also retire any lock recorded for the architecture it
+just resolved loosely, or a later reinstall would silently prefer that stale
+lock over the loose spec.  Locks for other platforms are kept.
 """
 
 import copy
@@ -211,10 +216,10 @@ class TestLockedEnvironmentInitialization:
         assert nw.env_manager.create_environment.called
 
 
-class TestCaptureMambaLockStep:
-    def test_step_inactive_without_env_lock(self, tmp_path):
+class TestManageMambaLockStep:
+    def test_capture_inactive_without_env_lock(self, tmp_path):
         nw = _fake_wrangler(tmp_path)
-        assert nw._capture_mamba_lock() is True
+        assert nw._manage_mamba_lock() is True
         nw.env_manager.capture_mamba_lock.assert_not_called()
 
     def test_capture_merges_lock_and_resaves(self, tmp_path, monkeypatch):
@@ -229,7 +234,7 @@ class TestCaptureMambaLockStep:
         nw.env_manager.capture_mamba_lock.return_value = SAMPLE_LOCK
         nw.spec_manager.revise_and_save.return_value = True
 
-        assert nw._capture_mamba_lock() is True
+        assert nw._manage_mamba_lock() is True
         nw.env_manager.capture_mamba_lock.assert_called_once_with("testenv", "linux-64")
         _args, kwargs = nw.spec_manager.revise_and_save.call_args
         saved = kwargs["mamba_locks"]
@@ -240,10 +245,129 @@ class TestCaptureMambaLockStep:
         nw = _fake_wrangler(tmp_path, env_lock=True)
         nw.compiled_kernel_name = "python3"  # maps to base
 
-        assert nw._capture_mamba_lock() is True
+        assert nw._manage_mamba_lock() is True
         nw.env_manager.capture_mamba_lock.assert_not_called()
         nw.spec_manager.revise_and_save.assert_not_called()
         assert nw.logger.warning.called
+
+
+class TestUnlockedCurationRetiresLock:
+    """No --env-lock means: never capture, and retire this architecture's lock.
+
+    An unlocked curation resolves and tests a loose tree; leaving this
+    architecture's recorded lock in place would let a later reinstall replay
+    the stale locked tree instead.  Other platforms' locks must survive
+    untouched, and a spec with no locks for this platform (or none at all)
+    must not trigger a pointless save.
+    """
+
+    def test_retires_current_platform_lock_keeps_others(self, tmp_path, monkeypatch):
+        nw = _fake_wrangler(tmp_path)  # env_lock defaults to False
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("linux-64")
+        )
+        other = "# Locked on platform: osx-arm64\n@EXPLICIT\n"
+        nw.spec_manager.get_output_data.return_value = {
+            "linux-64": SAMPLE_LOCK,
+            "osx-arm64": other,
+        }
+        nw.spec_manager.revise_and_save.return_value = True
+
+        assert nw._manage_mamba_lock() is True
+        nw.env_manager.capture_mamba_lock.assert_not_called()
+        nw.spec_manager.revise_and_save.assert_called_once()
+        _args, kwargs = nw.spec_manager.revise_and_save.call_args
+        assert kwargs["mamba_locks"] == {"osx-arm64": other}
+
+    def test_retiring_only_lock_saves_empty_map(self, tmp_path, monkeypatch):
+        nw = _fake_wrangler(tmp_path)
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("linux-64")
+        )
+        nw.spec_manager.get_output_data.return_value = {"linux-64": SAMPLE_LOCK}
+        nw.spec_manager.revise_and_save.return_value = True
+
+        assert nw._manage_mamba_lock() is True
+        _args, kwargs = nw.spec_manager.revise_and_save.call_args
+        assert kwargs["mamba_locks"] == {}
+
+    def test_no_locks_means_no_save(self, tmp_path):
+        nw = _fake_wrangler(tmp_path)
+        nw.spec_manager.get_output_data.return_value = None
+
+        assert nw._manage_mamba_lock() is True
+        nw.spec_manager.revise_and_save.assert_not_called()
+
+    def test_no_lock_for_current_platform_means_no_save(self, tmp_path, monkeypatch):
+        nw = _fake_wrangler(tmp_path)
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("osx-arm64")
+        )
+        nw.spec_manager.get_output_data.return_value = {"linux-64": SAMPLE_LOCK}
+
+        assert nw._manage_mamba_lock() is True
+        nw.spec_manager.revise_and_save.assert_not_called()
+
+    def test_unknown_platform_leaves_locks_untouched(self, tmp_path, monkeypatch):
+        nw = _fake_wrangler(tmp_path)
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("")
+        )
+        nw.spec_manager.get_output_data.return_value = {"linux-64": SAMPLE_LOCK}
+
+        assert nw._manage_mamba_lock() is True
+        nw.spec_manager.revise_and_save.assert_not_called()
+        assert nw.logger.warning.called
+
+    def test_retire_end_to_end_with_real_spec(self, tmp_path, monkeypatch):
+        """Real SpecManager + real file: unlocked curation removes this
+        platform's lock entry from the saved spec and re-stamps the hash."""
+        from nb_wrangler.spec_manager import SpecManager
+
+        nw = _fake_wrangler(tmp_path)
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("linux-64")
+        )
+        spec_dict = {
+            "image_spec_header": {
+                "image_name": "test-image",
+                "kernel_name": "test-kernel",
+                "deployment_name": "wrangler",
+                "python_version": "3.12",
+                "valid_on": "2026-01-01",
+                "expires_on": "2027-01-01",
+            },
+            "repositories": {},
+            "system": {
+                "spec_version": 2.5,
+                "spi": {"repo": "https://example.com/spi.git"},
+                "nb-wrangler": {"repo": "https://example.com/nbw.git"},
+                "date_updated": "2026-01-01T00:00:00",
+                "spec_sha256": "",
+            },
+            "out": {
+                "mamba_locks": {
+                    "linux-64": SAMPLE_LOCK,
+                    "osx-arm64": "# Locked on platform: osx-arm64\n@EXPLICIT\n",
+                }
+            },
+        }
+        spec_file = tmp_path / "spec.yaml"
+        spec_file.write_text(yaml.dump(spec_dict, default_flow_style=False))
+        sm = SpecManager()
+        assert sm.load_spec(spec_file) is True
+        nw.spec_manager = sm
+
+        assert nw._manage_mamba_lock() is True
+
+        saved_spec = nw.config.output_dir / spec_file.name
+        reloaded = SpecManager()
+        assert reloaded.load_spec(saved_spec) is True
+        remaining = reloaded.get_output_data("mamba_locks")
+        assert "linux-64" not in remaining
+        assert "osx-arm64" in remaining
+        # The content change must have produced a *valid* stamped hash.
+        assert reloaded.validate_sha256() is True
 
 
 class TestSpecCarriesLocks:
