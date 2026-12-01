@@ -304,6 +304,7 @@ class NotebookWrangler(
                 self._spec_add,
                 self._compile_mamba_requirements,
                 self._initialize_environment,
+                self._capture_mamba_lock,
                 self._compile_pip_requirements,
                 self._install_packages,
                 self._save_final_spec,
@@ -453,6 +454,7 @@ class NotebookWrangler(
             (self.config.clone_repos, self._prepare_all_repositories),
             (self.config.packages_compile, self._compile_requirements),
             (self.config.env_init, self._initialize_environment),
+            (self.config.env_lock, self._capture_mamba_lock),
             (self.config.packages_install, self._install_packages),
             (self.config.test_all or self.config.test_imports, self._test_imports),
             (self.config.test_all or self.config.test_notebooks, self._test_notebooks),
@@ -866,7 +868,14 @@ class NotebookWrangler(
         )
 
     def _initialize_environment(self) -> bool:
-        """Unconditionally initialize the target environment."""
+        """Unconditionally initialize the target environment.
+
+        When the spec carries an ``out.mamba_locks`` entry for the current
+        platform's subdir (production mode only), the environment is replayed
+        exactly from that ``@EXPLICIT`` lock with no re-solving.  Otherwise the
+        loose, solver-driven path is used, with a loud warning when the spec is
+        locked for *other* platforms but not this one.
+        """
         compiled_mamba_spec_str = self.spec_manager.get_output_data("mamba_spec", {})
 
         if not self.resolved_environment_name or not compiled_mamba_spec_str:
@@ -879,20 +888,81 @@ class NotebookWrangler(
                 f"Environment {self.resolved_environment_name} already exists, skipping re-install. Use --env-delete to remove."
             )
 
-        # Write the compiled mamba spec to a temporary file
-        temp_mamba_spec_file = (
-            self.config.output_dir / f"{self.resolved_environment_name}-mamba.yml"
-        )
-        with open(temp_mamba_spec_file, "w") as f:
-            f.write(compiled_mamba_spec_str)
-
-        if not self.env_manager.create_environment(
-            self.resolved_environment_name, temp_mamba_spec_file
-        ):
+        subdir = utils.platform_subdir()
+        locks = self.spec_manager.get_output_data("mamba_locks") or {}
+        lock_text = locks.get(subdir) if subdir else None
+        if lock_text and self.config.dev:
+            self.logger.info(
+                f"--dev mode ignores recorded mamba locks; re-solving {self.resolved_environment_name} loosely."
+            )
+            lock_text = None
+        if lock_text:
+            self.logger.info(
+                f"Replaying locked mamba environment for platform '{subdir}' (no re-solve)."
+            )
+            created = self.env_manager.create_environment_from_lock(
+                self.resolved_environment_name, lock_text
+            )
+        else:
+            if locks:
+                self.logger.warning(
+                    f"Spec is mamba-locked for {sorted(locks)} but not for this platform "
+                    f"('{subdir or 'unknown'}'). Falling back to a loose, re-solved "
+                    "environment; results may drift."
+                )
+            temp_mamba_spec_file = (
+                self.config.output_dir / f"{self.resolved_environment_name}-mamba.yml"
+            )
+            with open(temp_mamba_spec_file, "w") as f:
+                f.write(compiled_mamba_spec_str)
+            created = self.env_manager.create_environment(
+                self.resolved_environment_name, temp_mamba_spec_file
+            )
+        if not created:
             return False
         if not self._register_environment():
             return False
         return self._copy_spec_to_env()
+
+    def _capture_mamba_lock(self) -> bool:
+        """Capture the freshly created environment's @EXPLICIT lock.
+
+        Gated on ``--env-lock``. Runs after env creation and *before* pip
+        packages install so the lock reflects the pure conda state. Base
+        (pre-existing, platform-owned) environments are explicitly not
+        lockable and skip with a warning. The lock is stored in
+        ``out.mamba_locks`` keyed by the current platform's subdir and is
+        replayed verbatim on reinstall for that platform.
+        """
+        if not self.config.env_lock:
+            return True
+        env_name = self.resolved_environment_name
+        if is_base_env_name(env_name):
+            return self.logger.warning(
+                f"Base environment '{env_name}' is not lockable; skipping --env-lock "
+                "capture. Its conda layer stays loose by design."
+            )
+        subdir = utils.platform_subdir()
+        if not subdir:
+            return self.logger.error(
+                "Could not map this machine to a conda platform subdir; cannot lock."
+            )
+        lock_text = self.env_manager.capture_mamba_lock(env_name, subdir)
+        if not lock_text:
+            return self.logger.error(
+                f"Failed to capture mamba lock for environment {env_name}."
+            )
+        locks = copy.deepcopy(self.spec_manager.get_output_data("mamba_locks") or {})
+        locks[subdir] = lock_text
+        self.logger.info(
+            f"Recorded mamba lock for platform '{subdir}' "
+            f"({len(lock_text.splitlines())} lines)."
+        )
+        return self.spec_manager.revise_and_save(
+            self.config.output_dir,
+            add_sha256=not self.config.spec_ignore_hash,
+            mamba_locks=locks,
+        )
 
     def _install_packages(self) -> bool:
         """Unconditionally install packages and test imports."""

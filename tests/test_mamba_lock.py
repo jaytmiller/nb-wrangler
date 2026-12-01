@@ -1,0 +1,281 @@
+"""Tests for mamba-layer locking (--env-lock, out.mamba_locks).
+
+Locking records the fully-resolved @EXPLICIT package list of a wrangler
+created environment under the current platform's subdir and replays it
+verbatim on reinstall for a matching platform.  Base environments are
+explicitly not lockable, --dev ignores recorded locks, and a spec locked
+for other platforms warns loudly when this platform must fall back loose.
+"""
+
+import copy
+from subprocess import CompletedProcess
+from unittest.mock import MagicMock
+
+import yaml
+
+from nb_wrangler.config import WranglerConfig, set_args_config
+from nb_wrangler.spec_manager import lock_subdir
+
+
+def _platform_subdir(overrides):
+    """Return a platform_subdir stand-in always answering *overrides*."""
+    return lambda **kwargs: overrides
+
+
+SAMPLE_LOCK = (
+    "@EXPLICIT\n"
+    "https://conda.anaconda.org/conda-forge/linux-64/python-3.13.2-h1_0.conda#abc123\n"
+    "https://conda.anaconda.org/conda-forge/noarch/pip-25.0-pyhd8ed1ab_0.conda#def456\n"
+)
+
+
+class TestPlatformSubdir:
+    def test_linux_x86(self):
+        from nb_wrangler.utils import platform_subdir
+
+        assert platform_subdir("Linux", "x86_64") == "linux-64"
+
+    def test_linux_aarch(self):
+        from nb_wrangler.utils import platform_subdir
+
+        assert platform_subdir("Linux", "aarch64") == "linux-aarch64"
+
+    def test_darwin_arm(self):
+        from nb_wrangler.utils import platform_subdir
+
+        assert platform_subdir("Darwin", "arm64") == "osx-arm64"
+
+    def test_unknown_platform_is_empty(self):
+        from nb_wrangler.utils import platform_subdir
+
+        assert platform_subdir("Windows", "AMD64") == ""
+
+
+class TestLockSubdir:
+    def test_reads_wrangler_header(self):
+        lock = f"# Locked on platform: osx-arm64\n# Locked: 2026-11-30\n{SAMPLE_LOCK}"
+        assert lock_subdir(lock) == "osx-arm64"
+
+    def test_reads_mamba_platform_comment(self):
+        assert (
+            lock_subdir(f"# platform: linux-aarch64\n{SAMPLE_LOCK}") == "linux-aarch64"
+        )
+
+    def test_falls_back_to_url_segment(self):
+        assert lock_subdir(SAMPLE_LOCK) == "linux-64"
+
+    def test_empty_lock(self):
+        assert lock_subdir("") == ""
+
+
+class TestEnvironmentLockMethods:
+    """EnvironmentManager lock capture and replay against a faked mamba."""
+
+    def _manager(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("NBW_MM", str(tmp_path / "mm"))
+        from nb_wrangler.environment import EnvironmentManager
+
+        set_args_config(WranglerConfig(workflows=[], repos_dir=tmp_path / "repos"))
+        em = EnvironmentManager()
+        em.logger = MagicMock()
+        return em
+
+    def test_capture_prepends_metadata_header(self, tmp_path, monkeypatch):
+        em = self._manager(tmp_path, monkeypatch)
+
+        def fake_run(command, **kwargs):
+            return CompletedProcess(command, 0, stdout=SAMPLE_LOCK, stderr="")
+
+        monkeypatch.setattr(em, "wrangler_run", fake_run)
+        lock = em.capture_mamba_lock("testenv", "linux-64")
+        assert lock.startswith("# Locked on platform: linux-64\n")
+        assert "@EXPLICIT" in lock
+        assert SAMPLE_LOCK.strip() in lock
+
+    def test_capture_failure_returns_empty(self, tmp_path, monkeypatch):
+        em = self._manager(tmp_path, monkeypatch)
+
+        def fake_run(command, **kwargs):
+            return CompletedProcess(command, 1, stdout="", stderr="boom")
+
+        monkeypatch.setattr(em, "wrangler_run", fake_run)
+        assert em.capture_mamba_lock("testenv", "linux-64") == ""
+        assert em.logger.error.called
+
+    def test_create_from_lock_writes_file_and_replays(self, tmp_path, monkeypatch):
+        em = self._manager(tmp_path, monkeypatch)
+        lock = f"# Locked on platform: linux-64\n{SAMPLE_LOCK}"
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append((command, kwargs))
+            return CompletedProcess(command, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(em, "wrangler_run", fake_run)
+        assert em.create_environment_from_lock("testenv", lock) is True
+        command, _kwargs = calls[0]
+        lock_file = em.lock_file_path("testenv", "linux-64")
+        assert command[1] == "create"
+        assert command[command.index("-n") + 1] == "testenv"
+        assert command[command.index("-f") + 1] == str(lock_file)
+        assert lock_file.read_text() == lock
+
+
+def _fake_wrangler(tmp_path, **config_overrides):
+    """A NotebookWrangler shell wired only for _initialize/_lock testing."""
+    from nb_wrangler.wrangler import NotebookWrangler
+    from nb_wrangler.config import get_args_config
+
+    set_args_config(
+        WranglerConfig(
+            workflows=[],
+            repos_dir=tmp_path / "repos",
+            output_dir=tmp_path / "output",
+            **config_overrides,
+        )
+    )
+    nw = NotebookWrangler.__new__(NotebookWrangler)
+    nw.config = get_args_config()
+    nw.logger = MagicMock()
+    # Real WranglerLoggable logger.info/warning return True; mirror that so
+    # `return self.logger.warning(...)` style guards behave identically.
+    nw.logger.warning.return_value = True
+    nw.logger.info.return_value = True
+    (tmp_path / "output").mkdir(parents=True, exist_ok=True)
+    nw.env_manager = MagicMock()
+    nw.env_manager.environment_exists.return_value = False
+    nw.spec_manager = MagicMock()
+    nw.compiled_kernel_name = "testenv"
+    nw._register_environment = MagicMock(return_value=True)
+    nw._copy_spec_to_env = MagicMock(return_value=True)
+    return nw
+
+
+class TestLockedEnvironmentInitialization:
+    def test_lock_for_current_platform_replays_without_solving(
+        self, tmp_path, monkeypatch
+    ):
+        nw = _fake_wrangler(tmp_path)
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("linux-64")
+        )
+        locks = {"linux-64": SAMPLE_LOCK}
+        nw.spec_manager.get_output_data.side_effect = lambda key, default=None: {
+            "mamba_spec": "loose spec text",
+            "mamba_locks": copy.deepcopy(locks),
+        }.get(key, default)
+        nw.env_manager.create_environment_from_lock.return_value = True
+
+        assert nw._initialize_environment() is True
+        nw.env_manager.create_environment_from_lock.assert_called_once_with(
+            "testenv", SAMPLE_LOCK
+        )
+        nw.env_manager.create_environment.assert_not_called()
+
+    def test_lock_for_other_platform_warns_and_falls_back_loose(
+        self, tmp_path, monkeypatch
+    ):
+        nw = _fake_wrangler(tmp_path)
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("osx-arm64")
+        )
+        nw.spec_manager.get_output_data.side_effect = lambda key, default=None: {
+            "mamba_spec": "loose spec text",
+            "mamba_locks": {"linux-64": SAMPLE_LOCK},
+        }.get(key, default)
+        nw.env_manager.create_environment.return_value = True
+
+        assert nw._initialize_environment() is True
+        nw.env_manager.create_environment_from_lock.assert_not_called()
+        nw.env_manager.create_environment.assert_called_once()
+        (written_file,) = (
+            call_args[0][1]
+            for call_args in nw.env_manager.create_environment.call_args_list
+        )
+        assert written_file.read_text() == "loose spec text"
+        assert nw.logger.warning.called
+
+    def test_dev_mode_ignores_recorded_locks(self, tmp_path, monkeypatch):
+        nw = _fake_wrangler(tmp_path, dev=True)
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("linux-64")
+        )
+        nw.spec_manager.get_output_data.side_effect = lambda key, default=None: {
+            "mamba_spec": "loose spec text",
+            "mamba_locks": {"linux-64": SAMPLE_LOCK},
+        }.get(key, default)
+        nw.env_manager.create_environment.return_value = True
+
+        assert nw._initialize_environment() is True
+        nw.env_manager.create_environment_from_lock.assert_not_called()
+        assert nw.env_manager.create_environment.called
+
+
+class TestCaptureMambaLockStep:
+    def test_step_inactive_without_env_lock(self, tmp_path):
+        nw = _fake_wrangler(tmp_path)
+        assert nw._capture_mamba_lock() is True
+        nw.env_manager.capture_mamba_lock.assert_not_called()
+
+    def test_capture_merges_lock_and_resaves(self, tmp_path, monkeypatch):
+        nw = _fake_wrangler(tmp_path, env_lock=True)
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("linux-64")
+        )
+        existing = {"osx-arm64": "# Locked on platform: osx-arm64\n@EXPLICIT\n"}
+        nw.spec_manager.get_output_data.side_effect = lambda key, default=None: (
+            copy.deepcopy(existing) if key == "mamba_locks" else default
+        )
+        nw.env_manager.capture_mamba_lock.return_value = SAMPLE_LOCK
+        nw.spec_manager.revise_and_save.return_value = True
+
+        assert nw._capture_mamba_lock() is True
+        nw.env_manager.capture_mamba_lock.assert_called_once_with("testenv", "linux-64")
+        _args, kwargs = nw.spec_manager.revise_and_save.call_args
+        saved = kwargs["mamba_locks"]
+        assert saved["linux-64"] == SAMPLE_LOCK
+        assert saved["osx-arm64"] == existing["osx-arm64"]
+
+    def test_base_environment_is_not_lockable(self, tmp_path):
+        nw = _fake_wrangler(tmp_path, env_lock=True)
+        nw.compiled_kernel_name = "python3"  # maps to base
+
+        assert nw._capture_mamba_lock() is True
+        nw.env_manager.capture_mamba_lock.assert_not_called()
+        nw.spec_manager.revise_and_save.assert_not_called()
+        assert nw.logger.warning.called
+
+
+class TestSpecCarriesLocks:
+    """out.mamba_locks must load and validate like any other output field."""
+
+    def test_spec_with_mamba_locks_validates_and_round_trips(self, tmp_path):
+        from nb_wrangler.spec_manager import SpecManager
+
+        set_args_config(
+            WranglerConfig(workflows=[], repos_dir=tmp_path / "repos", spec_file="")
+        )
+        spec_dict = {
+            "image_spec_header": {
+                "image_name": "test-image",
+                "kernel_name": "test-kernel",
+                "deployment_name": "wrangler",
+                "python_version": "3.12",
+                "valid_on": "2026-01-01",
+                "expires_on": "2027-01-01",
+            },
+            "repositories": {},
+            "system": {
+                "spec_version": 2.5,
+                "spi": {"repo": "https://example.com/spi.git"},
+                "nb-wrangler": {"repo": "https://example.com/nbw.git"},
+                "date_updated": "2026-01-01T00:00:00",
+            },
+            "out": {"mamba_locks": {"linux-64": SAMPLE_LOCK}},
+        }
+        spec_file = tmp_path / "spec.yaml"
+        spec_file.write_text(yaml.dump(spec_dict, default_flow_style=False))
+        sm = SpecManager()
+        assert sm.load_spec(spec_file) is True
+        assert sm.validate() is True
+        assert sm.get_output_data("mamba_locks")["linux-64"] == SAMPLE_LOCK

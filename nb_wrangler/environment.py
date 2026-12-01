@@ -17,6 +17,7 @@ import re
 import subprocess
 import tempfile
 import contextlib
+import datetime
 import stat
 from subprocess import CompletedProcess
 from pathlib import Path
@@ -27,7 +28,7 @@ from collections.abc import Callable
 from .logger import WranglerLoggable
 from .config import WranglerConfigurable
 
-from .spec_manager import is_base_env_name
+from .spec_manager import is_base_env_name, lock_subdir
 
 from .constants import (
     NBW_ROOT,
@@ -277,6 +278,61 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
             result,
             f"Failed to create environment {env_name}: \n",
             f"Environment {env_name} created. It needs to be registered before JupyterLab will display it as an option:",
+        )
+
+    def lock_file_path(self, env_name: str, subdir: str) -> Path:
+        """Path of the per-subdir @EXPLICIT lock file we write for an env."""
+        return self.mm_envs_dir(env_name) / f"{env_name}-{subdir}.lock"
+
+    def capture_mamba_lock(self, env_name: str, subdir: str) -> str:
+        """Serialize the environment's current state as an @EXPLICIT lock.
+
+        The lock records the already-resolved package URLs (plus a metadata
+        header naming the platform and date) so a follow-on install can replay
+        exactly this tree with no re-resolution.
+        """
+        command = shlex.split(self.mamba_command) + [
+            "list",
+            "-n",
+            env_name,
+            "--explicit",
+        ]
+        result = self.wrangler_run(command, check=False)
+        if not isinstance(result, CompletedProcess) or result.returncode != 0:
+            stderr = getattr(result, "stderr", None) or ""
+            self.logger.error(f"Failed to capture mamba lock for {env_name}: {stderr}")
+            return ""
+        body = (result.stdout or "").strip()
+        header = (
+            f"# Locked on platform: {subdir}\n"
+            f"# Locked: {datetime.datetime.now().isoformat()}"
+        )
+        return f"{header}\n{body}"
+
+    def create_environment_from_lock(self, env_name: str, lock: str) -> bool:
+        """Create an environment by replaying an @EXPLICIT lock verbatim.
+
+        No solving happens: mamba installs exactly the pinned URLs the lock
+        names, which is the whole point of locking.
+        """
+        subdir = lock_subdir(lock) or utils.platform_subdir()
+        self.logger.info(f"Creating environment from mamba lock: {env_name} ({subdir})")
+        path = self.lock_file_path(env_name, subdir)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(lock)
+        command = shlex.split(self.mamba_command) + [
+            "create",
+            "--yes",
+            "-n",
+            env_name,
+            "-f",
+            str(path),
+        ]
+        result = self.wrangler_run(command, check=False, timeout=ENV_CREATE_TIMEOUT)
+        return self.handle_result(
+            result,
+            f"Failed to create environment {env_name} from lock: \n",
+            f"Environment {env_name} created from locked packages. It needs to be registered before JupyterLab will display it as an option:",
         )
 
     def delete_environment(self, env_name: str) -> bool:
