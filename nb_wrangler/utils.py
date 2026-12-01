@@ -6,6 +6,7 @@ import re
 import sys
 import urllib.parse
 import glob
+import platform
 
 # from typing import Optional
 import datetime
@@ -135,6 +136,36 @@ def select_highest_patch_tag(tags: list[str], ref: str) -> str | None:
 
     matching.sort(key=_sort_key, reverse=True)
     return matching[0]
+
+
+# -------------------------------------------------------------------------
+
+
+# Mapping from (OS name, CPU name) to conda "subdir" identifiers. A subdir is
+# the lock unit for mamba locking: one @EXPLICIT lock is valid for exactly one
+# subdir, so locks are recorded per subdir and only replayed on a match.
+_CONDA_PLATFORM_SUBDIRS = {
+    ("Linux", "x86_64"): "linux-64",
+    ("Linux", "aarch64"): "linux-aarch64",
+    ("Darwin", "arm64"): "osx-arm64",
+    ("Darwin", "x86_64"): "osx-64",
+}
+
+
+def platform_subdir(system_name: str | None = None, machine: str | None = None) -> str:
+    """Return the conda subdir (lock unit) for this host, or "" if unknown.
+
+    Purely informative: an unknown platform never blocks a run, it simply means
+    no lock on disk can match, so locked installation is unavailable here.
+
+    Both arguments are injectable to keep this testable and to let callers pin
+    the platform explicitly; defaults are the running host's values.
+    """
+    key = (
+        system_name if system_name else platform.system(),
+        machine if machine else platform.machine(),
+    )
+    return _CONDA_PLATFORM_SUBDIRS.get(key, "")
 
 
 # -------------------------------------------------------------------------

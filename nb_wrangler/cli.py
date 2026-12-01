@@ -273,6 +273,15 @@ def parse_args():
         help="Scans the user's kernel registry for 'dead' kernels (kernels pointing to non-existent environments) and removes them.",
     )
     env_group.add_argument(
+        "--env-lock",
+        action="store_true",
+        dest="env_lock",
+        help="Lock the mamba layer. During curation, capture the created environment's "
+        "@EXPLICIT package list into the spec (out.mamba_locks, keyed by platform). "
+        "During reinstall, replay that lock verbatim for a matching platform (no re-solve). "
+        "Base environments are not lockable.",
+    )
+    env_group.add_argument(
         "--env-compact",
         action="store_true",
         dest="env_compact",

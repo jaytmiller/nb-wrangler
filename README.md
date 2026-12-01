@@ -282,6 +282,7 @@ Workflows are commands that execute an ordered sequence of steps to accomplish s
 - `--env-activate`: Print a shell snippet (for `eval`/`source`) that activates the spec's environment by absolute path, including any data exports.
 - `--env-deactivate`: Print a shell snippet (for `eval`/`source`) that deactivates the current mamba environment.
 - `--env-compact`: Compact the wrangler installation by deleting package caches.
+- `--env-lock`: Lock the mamba layer — capture the created environment's `@EXPLICIT` package list into the spec (`out.mamba_locks`, keyed by platform) and replay it verbatim (no re-solve) on reinstall for a matching platform. Base environments are not lockable.
 - `--env-archive-format`: Override format for environment pack/unpack.
 - `--env-print-name`: Print the environment name for the spec.
 - `--env-kernel-cleanup`: Scans the user's kernel registry for 'dead' kernels (kernels pointing to non-existent environments) and removes them.
@@ -397,7 +398,7 @@ For a full list of options, run `nbw --help`.
 `nb-wrangler` uses several input formats to define the environment:
 
 - **Notebook (`.ipynb`):** Jupyter notebooks.
-- **Wrangler Spec (`spec.yaml`):** The main YAML file that defines the notebook repositories and Python environment. See the [spec format documentation](docs/spec-format.md) for details on the current spec format (version 2.3), which uses a `repositories` dictionary, named `selected_notebooks` blocks, top-level package lists, optional `assets`, `environment_vars`, `test_environment_vars`, and nested `system.commands` overrides.
+- **Wrangler Spec (`spec.yaml`):** The main YAML file that defines the notebook repositories and Python environment. See the [spec format documentation](docs/spec-format.md) for details on the current spec format (version 2.5), which uses a `repositories` dictionary, named `selected_notebooks` blocks, top-level package lists, optional `assets`, `environment_vars`, `test_environment_vars`, and nested `system.commands` overrides.
 - **Notebook Repo:** A Git repository containing Jupyter notebooks.  e.g., [TIKE Content](https://github.com/spacetelescope/tike_content), [Roman Notebooks](https://github.com/spacetelescope/roman_notebooks)
 - **nb-wrangler-images:**  The GitHub repository where production wrangler specs and the automated image-build pipelines now live.  [nb-wrangler-images](https://github.com/spacetelescope/nb-wrangler-images)
 - **Science Platform Images (`SPI`):**  The GitHub repository where code for the classic science platform Docker images is kept.  [Science Platform Images](https://github.com/spacetelescope/science-platform-images)

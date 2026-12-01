@@ -84,6 +84,7 @@ class WranglerConfig:
     env_register: bool = False
     env_unregister: bool = False
     env_compact: bool = False
+    env_lock: bool = False
     packages_ignore_versions: bool = False
     env_archive_format: str = ""
     env_print_name: bool = False
@@ -217,6 +218,7 @@ class WranglerConfig:
             env_unregister=args.env_unregister,
             env_archive_format=args.env_archive_format,
             env_compact=args.env_compact,
+            env_lock=getattr(args, "env_lock", False),
             packages_ignore_versions=args.packages_ignore_versions,
             env_print_name=args.env_print_name,
             env_activate=getattr(args, "env_activate", False),
