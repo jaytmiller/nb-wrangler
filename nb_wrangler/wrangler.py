@@ -304,7 +304,7 @@ class NotebookWrangler(
                 self._spec_add,
                 self._compile_mamba_requirements,
                 self._initialize_environment,
-                self._capture_mamba_lock,
+                self._manage_mamba_lock,
                 self._compile_pip_requirements,
                 self._install_packages,
                 self._save_final_spec,
@@ -454,7 +454,7 @@ class NotebookWrangler(
             (self.config.clone_repos, self._prepare_all_repositories),
             (self.config.packages_compile, self._compile_requirements),
             (self.config.env_init, self._initialize_environment),
-            (self.config.env_lock, self._capture_mamba_lock),
+            (self.config.env_lock, self._manage_mamba_lock),
             (self.config.packages_install, self._install_packages),
             (self.config.test_all or self.config.test_imports, self._test_imports),
             (self.config.test_all or self.config.test_notebooks, self._test_notebooks),
@@ -924,18 +924,21 @@ class NotebookWrangler(
             return False
         return self._copy_spec_to_env()
 
-    def _capture_mamba_lock(self) -> bool:
-        """Capture the freshly created environment's @EXPLICIT lock.
+    def _manage_mamba_lock(self) -> bool:
+        """Manage ``out.mamba_locks`` for the current platform.
 
-        Gated on ``--env-lock``. Runs after env creation and *before* pip
-        packages install so the lock reflects the pure conda state. Base
-        (pre-existing, platform-owned) environments are explicitly not
-        lockable and skip with a warning. The lock is stored in
-        ``out.mamba_locks`` keyed by the current platform's subdir and is
-        replayed verbatim on reinstall for that platform.
+        With ``--env-lock``: capture the freshly created environment's
+        @EXPLICIT lock (after env creation and *before* pip packages install,
+        so it reflects the pure conda state) under the current platform's
+        subdir. Base (pre-existing, platform-owned) environments are
+        explicitly not lockable and skip with a warning.
+
+        Without ``--env-lock``: retire (see ``_retire_mamba_lock``) whatever
+        lock this platform has, so a loose curation cannot leave a stale lock
+        that later reinstalls would prefer over the loose spec.
         """
         if not self.config.env_lock:
-            return True
+            return self._retire_mamba_lock()
         env_name = self.resolved_environment_name
         if is_base_env_name(env_name):
             return self.logger.warning(
@@ -962,6 +965,44 @@ class NotebookWrangler(
             self.config.output_dir,
             add_sha256=not self.config.spec_ignore_hash,
             mamba_locks=locks,
+        )
+
+    def _retire_mamba_lock(self) -> bool:
+        """Drop this architecture's recorded lock during an unlocked curation.
+
+        An unlocked curation just installed and *tested* a loose, re-resolved
+        tree. Any lock recorded for this same architecture describes a
+        different tree, so replaying it on a later reinstall would diverge the
+        environment from the spec's tested state. Locks for other platforms
+        are kept: they still faithfully describe those platforms.  When no
+        lock exists for this subdir (or any lock exists at all) this is a
+        true no-op.
+        """
+        locks = self.spec_manager.get_output_data("mamba_locks")
+        if not locks:
+            return True
+        subdir = utils.platform_subdir()
+        if not subdir:
+            self.logger.warning(
+                "Spec records mamba locks but this machine's conda subdir is "
+                "unknown; leaving recorded locks untouched."
+            )
+            return True
+        if subdir not in locks:
+            self.logger.debug(
+                f"No mamba lock recorded for '{subdir}'; nothing to retire."
+            )
+            return True
+        remaining = copy.deepcopy(locks)
+        remaining.pop(subdir)
+        self.logger.info(
+            f"Unlocked curation retiring the mamba lock recorded for this "
+            f"platform ('{subdir}'); remaining platforms: {sorted(remaining)}."
+        )
+        return self.spec_manager.revise_and_save(
+            self.config.output_dir,
+            add_sha256=not self.config.spec_ignore_hash,
+            mamba_locks=remaining,
         )
 
     def _install_packages(self) -> bool:
