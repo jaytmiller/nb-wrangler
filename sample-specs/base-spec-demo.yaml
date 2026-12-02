@@ -1,0 +1,73 @@
+# nb-wrangler specification file — DEMO root (base) spec, spec version 2.6.
+#
+# A root spec is a wrangler spec whose ultimate build input is itself: a
+# digest-pinned generic OS image (here Debian 13). Everything above the OS —
+# apt packages, the conda root environment, pip packages, and arbitrary root
+# shell tasks — is declared here and installed by the same wrangler-driven
+# build that mission images use, so base and mission images are structurally
+# identical and equally reproducible. Mission specs chain onto the image
+# built from a spec like this via their own `base:` section.
+#
+# Stamp the integrity hash (which this demo omits) with:
+#   nbw --spec-update-hash sample-specs/base-spec-demo.yaml
+
+image_spec_header:
+  image_name: unified-2026.1
+  deployment_name: unified
+  kernel_name: python3 # maps to the conda root environment ("base")
+  display_name: Unified Base 2026.1
+  description: |
+    Demo of a fully locked, wrangler-built base image: the minimum OS and
+    tooling required to support wrangler, plus the shared Jupyter platform
+    stack. Curating this spec with --env-lock produces the per-platform
+    @EXPLICIT lock that makes the base environment byte-reproducible.
+  valid_on: 2026-12-01
+  expires_on: 2099-12-31
+  python_version: 3.13
+
+# Root input: a generic OS server image, pinned by digest, plus the pinned
+# solver stage the base Dockerfile bind-mounts (as deployments/unified does).
+root_image:
+  name: debian:13
+  digest: sha256:d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809
+  micromamba:
+    name: mambaorg/micromamba:2.10.0
+    digest: sha256:e1476182cd40eb1f7c0cfae4adec9bfd78f3d7f05c61368306abfdc8939c1198
+
+# Minimum apt packages supporting wrangler and the platform, one apt
+# transaction (unpinned by design: apt stays a thin, OS-managed layer).
+apt_packages:
+  - ca-certificates
+  - locales
+  - netbase
+  - tini
+  - wget
+  - pandoc
+  - run-one
+  - fonts-liberation
+
+# Content of the conda root environment. Loose intent here; --env-lock
+# captures the @EXPLICIT per-platform lock in out.mamba_locks.
+extra_mamba_packages:
+  - conda
+  - mamba==2.10.0
+  - jupyterlab
+  - notebook>=7.2.2
+  - nbclassic
+  - jupyterhub-singleuser
+
+extra_pip_packages: []
+common_mamba_packages: []
+common_pip_packages: []
+
+# Arbitrary root tasks, executed as root during the base image build.
+dockerfile_aux_sh: |
+  mkdir -p /opt/environments
+
+system:
+  spec_version: 2.6
+  archive_format: .tar
+  spi:
+    repo: https://github.com/spacetelescope/science-platform-images.git
+  nb-wrangler:
+    repo: https://github.com/spacetelescope/nb-wrangler.git

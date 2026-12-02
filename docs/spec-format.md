@@ -444,3 +444,84 @@ dev_overrides:
 ```
 
 These keys are validated against the spec's keyword allow-list, so unknown keywords inside a `dev_overrides` block (e.g. typos like `extra_mamba_package`) will produce an error during validation.
+
+## Chained Specs and Images (spec 2.6)
+
+Wrangler specs can **chain**. The general abstraction is identical at every
+level of the chain: the host Dockerfile installs a minimum of apt packages
+required to support wrangler, and then wrangler specifies additional files to
+install (where and how), apt packages, a mamba environment and packages, pip
+packages, and a shell script that runs as root to perform arbitrary tasks —
+roughly in that sequence. In this way images cascade and are all structurally
+similar and capable of the same reproducibility, all managed by nb-wrangler,
+rather than the base image being built by a completely different process.
+
+A spec declares its place in the chain with exactly **one** of two mutually
+exclusive top-level sections:
+
+### **root_image** (root / base specs)
+
+A spec carrying `root_image` is a **root (base) spec**: its ultimate build
+input is a generic OS server image, pinned by content digest, and everything
+above the OS is wrangler-managed. Root/base specs curate no notebooks (the
+`repositories` required-key check is exempted), and their package lists define
+the base platform — the conda root environment, made byte-reproducible by
+curating with `--env-lock` (see `out.mamba_locks`).
+
+```yaml
+root_image:
+  name: debian:13
+  digest: sha256:d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809
+  micromamba:            # optional pinned solver stage
+    name: mambaorg/micromamba:2.10.0
+    digest: sha256:e1476182cd40eb1f7c0cfae4adec9bfd78f3d7f05c61368306abfdc8939c1198
+```
+
+- **name**: the generic OS image (name, optional tag). Required.
+- **digest**: `sha256:<64 hex>` content digest. Required.
+- **micromamba**: optional pinned micromamba stage image (`name` + `digest`),
+  mirroring how the unified Dockerfile pins its solver binary.
+
+### **base** (base-derived / mission specs)
+
+A spec carrying `base` is a **base-derived (mission) spec**: its image is
+built `FROM` the digest-pinned base image instance (the *authoritative* input)
+and `nbw --reinstall` inside that running base image creates the mission
+kernel environment. The section also points at the base *spec* so the base can
+be regenerated and audited from source.
+
+```yaml
+base:
+  spec:
+    repo: https://github.com/spacetelescope/nb-wrangler-images.git
+    ref: main
+    path: specs/unified/unified-2026.1.yaml
+    spec_sha256: 7c6466...  # bare 64-hex canonical digest (optional)
+  image:
+    name: ghcr.io/spacetelescope/nb-wrangler-images/unified:2026.1
+    digest: sha256:d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809
+```
+
+- **spec**: regeneration/audit pointer to the base wrangler spec. `repo` and
+  `path` required; `ref` optional (defaults to the repo default branch);
+  `spec_sha256` is the bare (no `sha256:` prefix) canonical digest of the
+  base spec, if recorded.
+- **image**: the pinned base image instance. `name` and `digest`
+  (`sha256:<64 hex>`) required. The digest wins at build time: it is what the
+  mission `FROM` resolves to.
+
+### Chain rules
+
+- `root_image` and `base` are **mutually exclusive**: a spec is either a root
+  (base) spec or a base-derived spec, never both.
+- Specs carrying either section are exempt from the `repositories`
+  required-key check (they curate no notebook repositories by design).
+- Both sections require the spec to declare `spec_version` 2.6 or later;
+  using them with an older declared version produces a warning.
+- **This is the schema layer only.** Through the 0.10.0 release, injection
+  and curation workflows do not yet consume `root_image`/`base`; they
+  round-trip untouched. Chain-aware injection, base image builds, and
+  FROM-digest wiring land in a follow-on release.
+
+Sample specs: `sample-specs/base-spec-demo.yaml` (root) and
+`sample-specs/mission-on-base-demo.yaml` (base-derived).

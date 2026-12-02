@@ -1,11 +1,22 @@
 """Spec validation logic extracted from SpecManager."""
 
+import re
+
 from .logger import WranglerLoggable
 from .constants import (
     WRANGLER_SPEC_VERSION,
     VALID_ARCHIVE_FORMATS,
     IGNOREABLE_CONTRIBUTIONS,
 )
+
+# Chainable specs (2.6). Spec version at which ``root_image``/``base`` were
+# introduced; using them on an older declared version only warns.
+CHAIN_SPEC_MIN_VERSION = 2.6
+
+# Pin forms: an image digest (``sha256:<64 hex>``) and the bare-hex form of
+# ``base.spec.spec_sha256`` (matching ``canonical_spec_sha256`` output).
+IMAGE_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+SPEC_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
 class SpecValidator(WranglerLoggable):
@@ -30,6 +41,7 @@ class SpecValidator(WranglerLoggable):
             and self._validate_system()
             and self._validate_spi_section()
             and self._validate_nb_wrangler_section()
+            and self._validate_chain_sections()
         )
         return validated
 
@@ -38,6 +50,14 @@ class SpecValidator(WranglerLoggable):
         no_errors = True
         for field in self.sm.REQUIRED_KEYWORDS:
             if field not in self.sm._spec:
+                # Chainable specs (2.6): a root (base) spec or a base-derived
+                # spec carries no notebook repositories by design; the
+                # ``repositories`` requirement applies only to standalone
+                # notebook-curation specs.
+                if field == "repositories" and (
+                    "root_image" in self.sm._spec or "base" in self.sm._spec
+                ):
+                    continue
                 no_errors = self.logger.error(f"Missing required field: {field}")
 
         for key in self.sm._spec:
@@ -414,3 +434,158 @@ class SpecValidator(WranglerLoggable):
                 spec_section, schema, f"{section_name}"
             )
         return no_errors
+
+    # ------------------------ Chained specs (spec 2.6) ----------------------
+
+    def _validate_chain_sections(self) -> bool:
+        """Validate the chain sections introduced in spec 2.6.
+
+        ``root_image`` marks a root (base) spec: its ultimate input is a
+        digest-pinned generic OS image, everything above it is wrangler
+        managed, and the built base image is fully reproducible. ``base``
+        marks a base-derived spec: the build starts ``FROM`` the digest-pinned
+        base image instance (authoritative) and records a pointer to the base
+        spec (regeneration/audit). The two are mutually exclusive.
+        """
+        has_root = "root_image" in self.sm._spec
+        has_base = "base" in self.sm._spec
+        if not (has_root or has_base):
+            return True
+        no_errors = True
+        if has_root and has_base:
+            no_errors = (
+                self.logger.error(
+                    "Spec declares both 'root_image' and 'base'; a spec is "
+                    "either a root (base) spec or a base-derived spec, never "
+                    "both."
+                )
+                and no_errors
+            )
+        if has_root:
+            no_errors = self._validate_root_image_section() and no_errors
+        if has_base:
+            no_errors = self._validate_base_section() and no_errors
+        try:
+            version = float(self.sm.system.get("spec_version"))
+        except (TypeError, ValueError):
+            version = None  # already reported by _validate_system
+        if version is not None and version < CHAIN_SPEC_MIN_VERSION:
+            self.logger.warning(
+                f"Chainable spec sections require spec_version "
+                f"{CHAIN_SPEC_MIN_VERSION}; this spec declares {version}. "
+                "Update the spec version and upgrade nb-wrangler."
+            )
+        return no_errors
+
+    def _check_pinned_image(self, block, desc) -> bool:
+        """Common checks for a name+digest pinned image block."""
+        no_errors = True
+        if not isinstance(block, dict):
+            return self.logger.error(f"'{desc}' must be a dictionary.")
+        name = block.get("name")
+        if not isinstance(name, str) or not name.strip():
+            no_errors = (
+                self.logger.error(f"'{desc}' requires an image 'name'.") and no_errors
+            )
+        digest = block.get("digest")
+        if not isinstance(digest, str) or not IMAGE_DIGEST_RE.fullmatch(digest):
+            no_errors = (
+                self.logger.error(
+                    f"'{desc}' requires a 'digest' of the form "
+                    f"'sha256:<64 hex characters>'."
+                )
+                and no_errors
+            )
+        return no_errors
+
+    def _check_unknown_keys(self, block, allowed, desc) -> bool:
+        """Report any keys of a mapping block missing from its allow-list."""
+        no_errors = True
+        if not isinstance(block, dict):
+            return no_errors
+        for key in block:
+            if key not in allowed:
+                no_errors = (
+                    self.logger.error(f"Unknown keyword '{key}' in {desc}.")
+                    and no_errors
+                )
+        return no_errors
+
+    def _validate_root_image_section(self) -> bool:
+        """Validate the ``root_image`` section of a root (base) spec."""
+        root_image = self.sm._spec.get("root_image")
+        if not isinstance(root_image, dict):
+            return self.logger.error("'root_image' must be a dictionary.")
+        allowed = self.sm.ALLOWED_KEYWORDS["root_image"]
+        no_errors = self._check_unknown_keys(root_image, allowed, "'root_image'")
+        no_errors = self._check_pinned_image(root_image, "root_image") and no_errors
+        micromamba = root_image.get("micromamba")
+        if micromamba is not None:
+            no_errors = (
+                self._validate_root_image_micromamba(micromamba, allowed["micromamba"])
+                and no_errors
+            )
+        return no_errors
+
+    def _validate_root_image_micromamba(self, micromamba, allowed) -> bool:
+        """Validate the optional pinned micromamba stage of a root image."""
+        if not isinstance(micromamba, dict):
+            return self.logger.error("'root_image.micromamba' must be a dictionary.")
+        no_errors = self._check_unknown_keys(
+            micromamba, allowed, "'root_image.micromamba'"
+        )
+        return (
+            self._check_pinned_image(micromamba, "root_image.micromamba") and no_errors
+        )
+
+    def _validate_base_section(self) -> bool:
+        """Validate the ``base`` section of a base-derived spec."""
+        base = self.sm._spec.get("base")
+        if not isinstance(base, dict):
+            return self.logger.error("'base' must be a dictionary.")
+        allowed = self.sm.ALLOWED_KEYWORDS["base"]
+        no_errors = self._check_unknown_keys(base, allowed, "'base'")
+        no_errors = (
+            self._validate_base_spec(base.get("spec"), allowed["spec"]) and no_errors
+        )
+        no_errors = (
+            self._validate_base_image(base.get("image"), allowed["image"]) and no_errors
+        )
+        return no_errors
+
+    def _validate_base_spec(self, spec_block, allowed) -> bool:
+        """Validate ``base.spec``: the regeneration pointer to the base spec."""
+        if not isinstance(spec_block, dict):
+            return self.logger.error(
+                "'base' requires a 'spec' block (repo/ref/path) pointing at "
+                "the base spec for regeneration."
+            )
+        no_errors = self._check_unknown_keys(spec_block, allowed, "'base.spec'")
+        for field in ("repo", "path"):
+            value = spec_block.get(field)
+            if not isinstance(value, str) or not value.strip():
+                no_errors = (
+                    self.logger.error(f"'base.spec' requires '{field}'.") and no_errors
+                )
+        hash_value = spec_block.get("spec_sha256")
+        if hash_value is not None and not (
+            isinstance(hash_value, str) and SPEC_SHA256_RE.fullmatch(hash_value)
+        ):
+            no_errors = (
+                self.logger.error(
+                    "'base.spec.spec_sha256' must be 64 lowercase hex "
+                    "characters (bare form, no 'sha256:' prefix)."
+                )
+                and no_errors
+            )
+        return no_errors
+
+    def _validate_base_image(self, image_block, allowed) -> bool:
+        """Validate ``base.image``: the authoritative pinned base instance."""
+        if image_block is None:
+            return self.logger.error(
+                "'base' requires an 'image' block (name/digest); the "
+                "digest-pinned image instance is the authoritative FROM."
+            )
+        no_errors = self._check_unknown_keys(image_block, allowed, "'base.image'")
+        return self._check_pinned_image(image_block, "base.image") and no_errors
