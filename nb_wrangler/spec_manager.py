@@ -39,30 +39,6 @@ def is_base_env_name(env_name: str | None) -> bool:
     return env_name == "base"
 
 
-def lock_subdir(lock: str) -> str:
-    """Extract the platform (subdir) a recorded mamba lock was made for.
-
-    Prefers the wrangler metadata header
-    (``# Locked on platform: linux-64``), then the mamba-generated
-    ``# platform: linux-64`` comment, then the subdir path segment
-    (``…/conda-forge/linux-64/pkg.conda``) of the first package URL.
-    Returns "" when no platform can be determined.
-    """
-    lines = (lock or "").splitlines()
-    for line in lines:
-        stripped = line.strip()
-        for marker in ("# Locked on platform:", "# platform:"):
-            if stripped.startswith(marker):
-                return stripped[len(marker) :].strip()
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("http") and "://" in stripped:
-            parts = stripped.split("?")[0].split("#")[0].split("/")
-            if len(parts) >= 2:
-                return parts[-2]
-    return ""
-
-
 # ---------------------------------------------------------------------------
 # Canonical spec-hashing (single source of the spec_sha256 algorithm)
 # ---------------------------------------------------------------------------

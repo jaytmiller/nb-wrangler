@@ -23,6 +23,46 @@ from .wrangler_mixin import WranglerWorkflowMixin
 from . import utils
 
 
+def lock_for_platform(locks: list, subdir: str) -> dict | None:
+    """Return the lock entry recorded for *subdir*, or None.
+
+    ``out.mamba_locks`` is a list of entries, each carrying an explicit
+    ``platform`` plus its per-package lock list.
+    """
+    if not subdir:
+        return None
+    for entry in locks or []:
+        if entry.get("platform") == subdir:
+            return entry
+    return None
+
+
+def lock_entry_replaced(locks: list, entry: dict) -> list:
+    """Return a copy of *locks* where *entry* replaces its platform's element.
+
+    Re-locking a platform overwrites that platform's entry in place (keeping
+    the other entries' positions, so spec diffs stay legible); a platform
+    locked for the first time appends a new element.
+    """
+    result = copy.deepcopy(locks or [])
+    for i, existing in enumerate(result):
+        if existing.get("platform") == entry["platform"]:
+            result[i] = entry
+            return result
+    result.append(entry)
+    return result
+
+
+def lock_entry_retired(locks: list, subdir: str) -> list:
+    """Return a copy of *locks* with *subdir*'s entry removed."""
+    return [e for e in copy.deepcopy(locks or []) if e.get("platform") != subdir]
+
+
+def locked_platforms(locks: list) -> list:
+    """Sorted list of platforms a locks list covers (for logging)."""
+    return sorted(e.get("platform", "unknown") for e in locks or [])
+
+
 def _parse_ls_remote_tags(result: object) -> list[str]:
     """Parse tag names from ``git ls-remote --tags`` output.
 
@@ -889,24 +929,24 @@ class NotebookWrangler(
             )
 
         subdir = utils.platform_subdir()
-        locks = self.spec_manager.get_output_data("mamba_locks") or {}
-        lock_text = locks.get(subdir) if subdir else None
-        if lock_text and self.config.dev:
+        locks = self.spec_manager.get_output_data("mamba_locks") or []
+        lock_entry = lock_for_platform(locks, subdir)
+        if lock_entry and self.config.dev:
             self.logger.info(
                 f"--dev mode ignores recorded mamba locks; re-solving {self.resolved_environment_name} loosely."
             )
-            lock_text = None
-        if lock_text:
+            lock_entry = None
+        if lock_entry:
             self.logger.info(
                 f"Replaying locked mamba environment for platform '{subdir}' (no re-solve)."
             )
             created = self.env_manager.create_environment_from_lock(
-                self.resolved_environment_name, lock_text
+                self.resolved_environment_name, lock_entry
             )
         else:
             if locks:
                 self.logger.warning(
-                    f"Spec is mamba-locked for {sorted(locks)} but not for this platform "
+                    f"Spec is mamba-locked for {locked_platforms(locks)} but not for this platform "
                     f"('{subdir or 'unknown'}'). Falling back to a loose, re-solved "
                     "environment; results may drift."
                 )
@@ -927,11 +967,12 @@ class NotebookWrangler(
     def _manage_mamba_lock(self) -> bool:
         """Manage ``out.mamba_locks`` for the current platform.
 
-        With ``--env-lock``: capture the freshly created environment's
-        @EXPLICIT lock (after env creation and *before* pip packages install,
-        so it reflects the pure conda state) under the current platform's
-        subdir. Base (pre-existing, platform-owned) environments are
-        explicitly not lockable and skip with a warning.
+        With ``--env-lock``: capture the freshly created environment's lock
+        (after env creation and *before* pip packages install, so it reflects
+        the pure conda state) as a new ``out.mamba_locks`` entry tagged with
+        the current platform's subdir; re-locking replaces that platform's
+        existing element. Base (pre-existing, platform-owned) environments
+        are explicitly not lockable and skip with a warning.
 
         Without ``--env-lock``: retire (see ``_retire_mamba_lock``) whatever
         lock this platform has, so a loose curation cannot leave a stale lock
@@ -950,16 +991,16 @@ class NotebookWrangler(
             return self.logger.error(
                 "Could not map this machine to a conda platform subdir; cannot lock."
             )
-        lock_text = self.env_manager.capture_mamba_lock(env_name, subdir)
-        if not lock_text:
+        lock_entry = self.env_manager.capture_mamba_lock(env_name, subdir)
+        if not lock_entry:
             return self.logger.error(
                 f"Failed to capture mamba lock for environment {env_name}."
             )
-        locks = copy.deepcopy(self.spec_manager.get_output_data("mamba_locks") or {})
-        locks[subdir] = lock_text
+        existing = self.spec_manager.get_output_data("mamba_locks") or []
+        locks = lock_entry_replaced(existing, lock_entry)
         self.logger.info(
             f"Recorded mamba lock for platform '{subdir}' "
-            f"({len(lock_text.splitlines())} lines)."
+            f"({len(lock_entry['packages'])} package locks)."
         )
         return self.spec_manager.revise_and_save(
             self.config.output_dir,
@@ -988,16 +1029,15 @@ class NotebookWrangler(
                 "unknown; leaving recorded locks untouched."
             )
             return True
-        if subdir not in locks:
+        remaining = lock_entry_retired(locks, subdir)
+        if len(remaining) == len(locks):
             self.logger.debug(
                 f"No mamba lock recorded for '{subdir}'; nothing to retire."
             )
             return True
-        remaining = copy.deepcopy(locks)
-        remaining.pop(subdir)
         self.logger.info(
             f"Unlocked curation retiring the mamba lock recorded for this "
-            f"platform ('{subdir}'); remaining platforms: {sorted(remaining)}."
+            f"platform ('{subdir}'); remaining platforms: {locked_platforms(remaining)}."
         )
         return self.spec_manager.revise_and_save(
             self.config.output_dir,

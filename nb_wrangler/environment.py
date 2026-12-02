@@ -28,7 +28,7 @@ from collections.abc import Callable
 from .logger import WranglerLoggable
 from .config import WranglerConfigurable
 
-from .spec_manager import is_base_env_name, lock_subdir
+from .spec_manager import is_base_env_name
 
 from .constants import (
     NBW_ROOT,
@@ -284,12 +284,40 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         """Path of the per-subdir @EXPLICIT lock file we write for an env."""
         return self.mm_envs_dir(env_name) / f"{env_name}-{subdir}.lock"
 
-    def capture_mamba_lock(self, env_name: str, subdir: str) -> str:
-        """Serialize the environment's current state as an @EXPLICIT lock.
+    @staticmethod
+    def parse_explicit_lock(text: str) -> list[str]:
+        """Parse @EXPLICIT lock text into its list of package URLs.
 
-        The lock records the already-resolved package URLs (plus a metadata
-        header naming the platform and date) so a follow-on install can replay
-        exactly this tree with no re-resolution.
+        The '@EXPLICIT' marker and any comment lines are format furniture;
+        the payload is one fully-resolved package URL (with content hash)
+        per line, which the spec records as one list element each.
+        """
+        packages = []
+        for line in (text or "").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or stripped.startswith("@"):
+                continue
+            packages.append(stripped)
+        return packages
+
+    @staticmethod
+    def render_explicit_lock(packages: list[str]) -> str:
+        """Round-trip a recorded package-lock list back into @EXPLICIT form.
+
+        mamba consumes explicit locks as a text file whose first line is
+        '@EXPLICIT' followed by one package URL per line; this rebuilds
+        exactly that from the spec's readable per-package list.
+        """
+        return "@EXPLICIT\n" + "\n".join(packages) + "\n"
+
+    def capture_mamba_lock(self, env_name: str, subdir: str) -> dict:
+        """Serialize the environment's current state as a structured lock entry.
+
+        Returns a dict with ``platform`` (the subdir this lock is valid for),
+        ``locked`` (capture timestamp) and ``packages`` (every fully-resolved
+        package URL, one element per package) so a follow-on install can
+        replay exactly this tree with no re-resolution.  An empty dict means
+        capture failed (including a lock that would name no packages).
         """
         command = shlex.split(self.mamba_command) + [
             "list",
@@ -301,25 +329,32 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         if not isinstance(result, CompletedProcess) or result.returncode != 0:
             stderr = getattr(result, "stderr", None) or ""
             self.logger.error(f"Failed to capture mamba lock for {env_name}: {stderr}")
-            return ""
-        body = (result.stdout or "").strip()
-        header = (
-            f"# Locked on platform: {subdir}\n"
-            f"# Locked: {datetime.datetime.now().isoformat()}"
-        )
-        return f"{header}\n{body}"
+            return {}
+        packages = self.parse_explicit_lock(result.stdout or "")
+        if not packages:
+            self.logger.error(
+                f"Mamba lock capture for {env_name} named no packages; refusing an empty lock."
+            )
+            return {}
+        return {
+            "platform": subdir,
+            "locked": datetime.datetime.now().isoformat(),
+            "packages": packages,
+        }
 
-    def create_environment_from_lock(self, env_name: str, lock: str) -> bool:
-        """Create an environment by replaying an @EXPLICIT lock verbatim.
+    def create_environment_from_lock(self, env_name: str, lock: dict) -> bool:
+        """Create an environment by replaying a recorded lock entry verbatim.
 
-        No solving happens: mamba installs exactly the pinned URLs the lock
-        names, which is the whole point of locking.
+        The structured, one-package-per-element lock list is converted back
+        into the @EXPLICIT file form mamba consumes.  No solving happens:
+        mamba installs exactly the pinned URLs the lock names, which is the
+        whole point of locking.
         """
-        subdir = lock_subdir(lock) or utils.platform_subdir()
+        subdir = lock.get("platform") or utils.platform_subdir()
         self.logger.info(f"Creating environment from mamba lock: {env_name} ({subdir})")
         path = self.lock_file_path(env_name, subdir)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(lock)
+        path.write_text(self.render_explicit_lock(lock.get("packages") or []))
         command = shlex.split(self.mamba_command) + [
             "create",
             "--yes",

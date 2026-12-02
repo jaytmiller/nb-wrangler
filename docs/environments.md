@@ -201,18 +201,31 @@ machines and dates. The pip layer has always been fully locked
 created (and *before* pip packages install, so the lock reflects the pure
 conda state), the wrangler captures `mamba list --explicit` — every
 fully-resolved package URL with its content hash — and records it in
-`out.mamba_locks`, keyed by the curating machine's conda subdir (`linux-64`,
-`osx-arm64`, …) with a metadata header naming the platform and date.
+`out.mamba_locks`, which is a **list** of lock entries: one entry per
+platform, each carrying the platform, the lock date, and *one package per
+list element* for maximum readability and clean, line-per-package git diffs:
+
+```yaml
+out:
+  mamba_locks:
+    - platform: linux-64
+      locked: "2026-12-01T05:30:00"
+      packages:
+        - https://conda.anaconda.org/conda-forge/linux-64/python-3.13.2-h1_0.conda#abc123
+        - https://conda.anaconda.org/conda-forge/noarch/pip-25.0-pyhd8ed1ab_0.conda#def456
+```
 
 **Replaying a lock.** On install, if `out.mamba_locks` contains an entry for
-the *current* platform's subdir, the environment is created from that lock
+the *current* platform's subdir, that entry is converted back into the
+`@EXPLICIT` file form mamba consumes and the environment is created from it
 verbatim: no solving, per-package hash verification, byte-identical tree.
-Because micromamba can only ever solve for the machine it runs on, locks are
-**per platform**: each platform you care about needs one locking-curation run
-there once (a spec curated on a Mac carries an `osx-arm64` lock until someone
-also locks on linux, and so on). If no entry matches the current platform, the
-wrangler warns loudly and falls back to today's loose re-solve. A `--dev` run
-always ignores recorded locks (you are editing the inputs on purpose).
+Because micromamba can only ever solve for the machine it runs on, entries
+are **per platform**: each platform you care about needs one locking-curation
+run there once (a spec curated on a Mac carries an `osx-arm64` entry until
+someone also locks on linux, and so on). If no entry matches the current
+platform, the wrangler warns loudly and falls back to today's loose re-solve.
+A `--dev` run always ignores recorded locks (you are editing the inputs on
+purpose).
 
 **Unlocked is not merely "not locked".** When curation runs *without*
 `--env-lock` and the spec carries a lock for the architecture being curated,
