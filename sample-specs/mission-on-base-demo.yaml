@@ -1,0 +1,49 @@
+# nb-wrangler specification file — DEMO base-derived (mission) spec, 2.6.
+#
+# A base-derived mission spec declares no OS inputs of its own: its image is
+# built FROM the digest-pinned base image instance under `base.image`
+# (authoritative), and `nbw --reinstall` inside that running base image
+# creates the mission kernel environment from the package lists below. The
+# `base.spec` pointer records the root spec that produced the base image so
+# the entire chain stays regenerable and auditable.
+#
+# Stamp the integrity hash (which this demo omits) with:
+#   nbw --spec-update-hash sample-specs/mission-on-base-demo.yaml
+
+image_spec_header:
+  image_name: example-mission-2026.1
+  deployment_name: wrangler
+  kernel_name: example
+  display_name: Example Mission
+  description: |
+    Demo mission chained onto the unified base image built from
+    sample-specs/base-spec-demo.yaml.
+  valid_on: 2026-12-01
+  expires_on: 2027-06-01
+  python_version: 3.13
+
+base:
+  # Regeneration/audit pointer: the root (base) spec behind the base image.
+  spec:
+    repo: https://github.com/spacetelescope/nb-wrangler-images.git
+    ref: main
+    path: specs/unified/unified-2026.1.yaml
+  # Authoritative build input: the digest-pinned base image instance.
+  image:
+    name: ghcr.io/spacetelescope/nb-wrangler-images/unified:2026.1
+    digest: sha256:d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809
+
+extra_mamba_packages: []
+common_mamba_packages: []
+extra_pip_packages:
+  - boto3
+common_pip_packages: []
+apt_packages: []
+
+system:
+  spec_version: 2.6
+  archive_format: .tar
+  spi:
+    repo: https://github.com/spacetelescope/science-platform-images.git
+  nb-wrangler:
+    repo: https://github.com/spacetelescope/nb-wrangler.git

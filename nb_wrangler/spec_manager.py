@@ -290,6 +290,35 @@ class SpecManager(
     def notebook_selections(self) -> dict[str, Any]:
         return self._spec.get("selected_notebooks") or {}
 
+    # ---------------------------- Chain properties ------------------------
+    @property
+    def root_image(self) -> dict[str, Any] | None:
+        """Root (base) spec marker: the digest-pinned OS image (plus optional
+        digest-pinned micromamba stage) that is the ultimate build input of a
+        fully locked, wrangler-built base image. Mutually exclusive with
+        ``base``; presence of either section gates chain validation (2.6)."""
+        return self._spec.get("root_image")
+
+    @property
+    def base(self) -> dict[str, Any] | None:
+        """Base-derived spec marker: a pointer to the base wrangler spec
+        (regeneration/audit path) plus the digest-pinned base image instance
+        (authoritative build input). Mutually exclusive with ``root_image``."""
+        return self._spec.get("base")
+
+    @property
+    def base_image_ref(self) -> str | None:
+        """Authoritative ``name@digest`` FROM reference for base-derived specs.
+
+        The digest pins the exact base image instance the mission image must
+        be built upon; ``base.spec`` only records how that image was built.
+        """
+        image = (self.base or {}).get("image") or {}
+        name, digest = image.get("name"), image.get("digest")
+        if name and digest:
+            return f"{name}@{digest}"
+        return None
+
     # ---------------------------- Refdata properties ------------------------
     @property
     def refdata_dependencies(self) -> dict[str, Any] | None:
@@ -1078,6 +1107,24 @@ class SpecManager(
             "exclude_subdirs",
             "tests",
         ],
+        # Chainable specs (2.6): root_image marks a root/base spec whose root
+        # input is a digest-pinned OS image; base marks a base-derived spec
+        # chained onto a built base image. Mutually exclusive; validated in
+        # spec_validator._validate_chain_sections.
+        "root_image": {
+            "name": None,
+            "digest": None,
+            "micromamba": {"name": None, "digest": None},
+        },
+        "base": {
+            "spec": {
+                "repo": None,
+                "ref": None,
+                "path": None,
+                "spec_sha256": None,
+            },
+            "image": {"name": None, "digest": None},
+        },
         "out": [
             "repositories",
             "test_notebooks",
