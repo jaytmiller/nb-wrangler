@@ -73,6 +73,13 @@ def _validator_from_spec(tmp_path, spec):
     set_args_config(
         WranglerConfig(workflows=[], spec_file="", repos_dir=tmp_path / "repos")
     )
+    # The configured logger is a process-wide singleton; start each test with
+    # clean accumulators so warning/error assertions are meaningful.
+    from nb_wrangler.logger import get_configured_logger
+
+    log = get_configured_logger()
+    log.errors.clear()
+    log.warnings.clear()
     mock_sm = MagicMock()
     mock_sm._spec = spec
     mock_sm.header = spec.get("image_spec_header", {})
@@ -180,7 +187,7 @@ class TestChainVersionGating:
         validator = _validator_from_spec(tmp_path, spec)
         # Warning only: the content is structurally valid for a 2.6 reader.
         assert validator.validate() is True
-        assert any("spec_version" in w for w in validator.logger.warnings)
+        assert any("Chainable spec sections" in w for w in validator.logger.warnings)
 
     def test_standalone_spec_unaffected_by_chain_rules(self, tmp_path):
         spec = _mission_spec()
