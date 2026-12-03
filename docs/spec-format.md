@@ -424,6 +424,54 @@ assets:
 
 This example clones the repository, copies all files under `models/` into `/opt/app/models/`, and places a single configuration file at `/opt/app/config/model.yaml`.
 
+#### Asset Kinds and Install Metadata (spec 2.7)
+
+Every asset declares exactly **one kind** (mutually exclusive):
+
+- **`repo:`** — a git source (`source` required, `ref` optional). Reproducible
+  because the ref resolves to a commit recorded in `out.repositories`.
+- **`uri:`** — an http(s) download that **must** carry a `sha256` content pin
+  (bare 64-hex form). nbw downloads at injection time, verifies the digest,
+  and stages the verified bytes; nothing floats into the image unpinned.
+- **`inline:`** — literal file content written into the build context as-is.
+  Pinned by construction; ideal for small configs and rc-style files. Inline
+  entries take no `source`, `ref`, `contents_only`, or `sha256` fields.
+
+Each entry also supports optional install metadata applied by the generated
+`install-assets.sh` **after** the copy:
+
+- **`owner`** / **`group`**: POSIX user/group name or numeric id. When either
+  is declared, `chown -R` is applied to the destination (the undeclared half
+  defaults to `root`). When neither is declared no `chown` runs at all —
+  ownership stays what the copying user produces (historical behavior).
+- **`mode`**: octal string (e.g. `"0755"`). When declared, `chmod -R` is
+  applied to the destination; executables must declare it. When absent, mode
+  is untouched (historical behavior).
+
+```yaml
+assets:
+  - inline: |
+      #!/bin/bash -eu
+      echo "initialized"
+    destination: /opt/environments/base-init.sh
+    mode: "0755"
+  - uri: https://example.com/tools/some-tool
+    sha256: 3f01b858d88960f864cad56a03d2425955ae3951a979378da612af960c5f6b59
+    destination: /usr/local/bin/some-tool
+    owner: root
+    group: root
+    mode: "0755"
+```
+
+`uri`/`inline` kinds and the `owner`/`group`/`mode`/`sha256` fields are 2.7
+features: using them on a spec that *declares* an older `system.spec_version`
+produces a warning (the spec still validates). Plain `repo` assets behave
+exactly as before on every spec version.
+
+`assets` also participates in `dev_overrides` with full-replacement semantics:
+a `dev_overrides.assets` list (in `--dev` mode) replaces the top-level list
+entirely, like the package lists.
+
 ### **Package-List Dev Overrides**
 
 In addition to overriding scalar/section values (repositories, data definitions, SPI refs), `dev_overrides` also supports full-replacement overrides for the five top-level package-list fields: `extra_mamba_packages`, `common_mamba_packages`, `extra_pip_packages`, `common_pip_packages`, and `apt_packages`.

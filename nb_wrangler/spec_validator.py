@@ -13,10 +13,23 @@ from .constants import (
 # introduced; using them on an older declared version only warns.
 CHAIN_SPEC_MIN_VERSION = 2.6
 
+# Asset kinds ``uri``/``inline`` and the per-entry install-metadata fields
+# (``owner``/``group``/``mode``/``sha256``) are 2.7 features; using them on a
+# spec declaring an older spec_version only warns.
+ASSET_FEATURE_MIN_VERSION = 2.7
+
 # Pin forms: an image digest (``sha256:<64 hex>``) and the bare-hex form of
 # ``base.spec.spec_sha256`` (matching ``canonical_spec_sha256`` output).
 IMAGE_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 SPEC_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+# Asset install-metadata formats: octal mode and POSIX-ish user/group names
+# (numeric uid/gid permitted, matching docker-stacks convention).
+ASSET_MODE_RE = re.compile(r"[0-7]{3,4}")
+ASSET_OWNER_RE = re.compile(r"[a-z_][a-z0-9_-]*|[0-9]+")
+
+# Presence of any of these keys marks an asset entry as using 2.7 features.
+ASSET_FEATURE_KEYS = ("uri", "inline", "owner", "group", "mode", "sha256")
 
 
 class SpecValidator(WranglerLoggable):
@@ -38,6 +51,7 @@ class SpecValidator(WranglerLoggable):
             and self._validate_repositories_section()
             and self._validate_refdata_dependencies_section()
             and self._validate_notebook_selections_section()
+            and self._validate_assets_section()
             and self._validate_system()
             and self._validate_spi_section()
             and self._validate_nb_wrangler_section()
@@ -316,6 +330,192 @@ class SpecValidator(WranglerLoggable):
                     f"Missing required 'include_subdirs' field in notebook selection '{name}'."
                 )
         return no_errors
+
+    # ------------------------ Assets (spec 2.7) ------------------------------
+
+    def _validate_assets_section(self) -> bool:
+        """Validate the ``assets`` section: the spec-driven copy list.
+
+        Every entry declares exactly one kind: ``repo`` (git), ``uri``
+        (http(s), mandatory ``sha256`` content pin), or ``inline`` (literal
+        content, pinned by construction). ``owner``/``group``/``mode`` are
+        optional install metadata applied at the fixed asset install point.
+        ``uri``/``inline`` kinds and the metadata fields are 2.7 features;
+        using them on a spec declaring an older spec_version warns.
+        """
+        raw = self.sm._spec.get("assets")
+        if raw is None:
+            return True
+        if not isinstance(raw, list):
+            return self.logger.error("'assets' must be a list.")
+        no_errors = self._validate_asset_parents(raw)
+        # Only flatten once every raw entry is known to be a mapping;
+        # flatten_asset_entries assumes dicts at the top level.
+        if not all(isinstance(entry, dict) for entry in raw):
+            return no_errors
+        # Lazy import: spec_manager imports this module at load time.
+        from .spec_manager import SpecManager
+
+        feature = False
+        for asset in SpecManager.flatten_asset_entries(raw):
+            entry_ok, entry_feature = self._validate_asset_entry(asset)
+            no_errors = entry_ok and no_errors
+            feature = feature or entry_feature
+        if feature:
+            self._warn_asset_feature_version()
+        return no_errors
+
+    def _validate_asset_parents(self, raw) -> bool:
+        """Validate raw (pre-flatten) asset entries: dicts, grouped repo, keys."""
+        no_errors = True
+        for entry in raw:
+            if not isinstance(entry, dict):
+                no_errors = (
+                    self.logger.error(
+                        "Asset entries must be dictionaries; "
+                        f"got {type(entry).__name__}."
+                    )
+                    and no_errors
+                )
+                continue
+            grouped = "items" in entry
+            if grouped and "repo" not in entry:
+                no_errors = (
+                    self.logger.error(
+                        "Grouped asset parent (with 'items') requires 'repo'."
+                    )
+                    and no_errors
+                )
+            # Grouped parents may only carry repo/ref/items; any other
+            # parent-level key would be silently dropped when flattening.
+            allowed = (
+                {"repo", "ref", "items"}
+                if grouped
+                else set(self.sm.ALLOWED_KEYWORDS["assets"][0])
+            )
+            for key in entry:
+                if key not in allowed:
+                    no_errors = (
+                        self.logger.error(f"Unknown keyword '{key}' in asset entry.")
+                        and no_errors
+                    )
+        return no_errors
+
+    def _validate_asset_entry(self, asset) -> tuple[bool, bool]:
+        """Validate one flattened asset entry.
+
+        Returns ``(no_errors, uses_2_7_feature)``.
+        """
+        feature = any(key in asset for key in ASSET_FEATURE_KEYS)
+        kinds = [kind for kind in ("repo", "uri", "inline") if kind in asset]
+        kind_ok = len(kinds) == 1
+        if not kind_ok:
+            self.logger.error(
+                f"Asset entry must declare exactly one kind (repo/uri/inline); "
+                f"found: {kinds if kinds else 'none'}."
+            )
+        kind = kinds[0] if kinds else "repo"
+        destination = asset.get("destination")
+        dest_ok = isinstance(destination, str) and bool(destination.strip())
+        if not dest_ok:
+            self.logger.error("Asset entry requires a 'destination' path.")
+        no_errors = dest_ok and kind_ok
+        checker = {
+            "repo": self._check_repo_asset,
+            "uri": self._check_uri_asset,
+            "inline": self._check_inline_asset,
+        }[kind]
+        no_errors = checker(asset) and no_errors
+        return self._check_asset_metadata(asset) and no_errors, feature
+
+    def _check_repo_asset(self, asset) -> bool:
+        """Repo-kind check: a git source path is required."""
+        source = asset.get("source")
+        if not isinstance(source, str) or not source.strip():
+            return self.logger.error("Repo asset entry requires a 'source' path.")
+        return True
+
+    def _check_uri_asset(self, asset) -> bool:
+        """Uri-kind check: URL plus mandatory content pin, no git fields."""
+        no_errors = True
+        uri = asset.get("uri")
+        if not isinstance(uri, str) or not uri.strip():
+            no_errors = (
+                self.logger.error("Uri asset entry requires a 'uri' URL.") and no_errors
+            )
+        if "source" in asset or "contents_only" in asset:
+            no_errors = (
+                self.logger.error(
+                    "Uri assets take no 'source'/'contents_only'; the whole "
+                    "downloaded file is the asset."
+                )
+                and no_errors
+            )
+        hash_value = asset.get("sha256")
+        if not isinstance(hash_value, str) or not SPEC_SHA256_RE.fullmatch(hash_value):
+            no_errors = (
+                self.logger.error(
+                    "Uri assets require a 'sha256' pin: 64 lowercase hex "
+                    "characters (bare form)."
+                )
+                and no_errors
+            )
+        return no_errors
+
+    def _check_inline_asset(self, asset) -> bool:
+        """Inline-kind check: literal text, no git/pin fields."""
+        no_errors = True
+        if not isinstance(asset.get("inline"), str):
+            no_errors = self.logger.error(
+                "Inline asset entry requires string 'inline' content."
+            )
+        for forbidden in ("source", "contents_only", "sha256", "ref"):
+            if forbidden in asset:
+                no_errors = (
+                    self.logger.error(f"Inline assets take no '{forbidden}' field.")
+                    and no_errors
+                )
+        return no_errors
+
+    def _check_asset_metadata(self, asset) -> bool:
+        """Validate optional install metadata (mode/owner/group) formats."""
+        no_errors = True
+        mode = asset.get("mode")
+        if "mode" in asset and not (
+            isinstance(mode, str) and ASSET_MODE_RE.fullmatch(mode)
+        ):
+            no_errors = (
+                self.logger.error(
+                    f"Asset 'mode' must be an octal string like '0755'; got {mode!r}."
+                )
+                and no_errors
+            )
+        for field in ("owner", "group"):
+            value = asset.get(field)
+            if field in asset and not (
+                isinstance(value, str) and ASSET_OWNER_RE.fullmatch(value)
+            ):
+                no_errors = (
+                    self.logger.error(
+                        f"Asset '{field}' must be a POSIX user/group name or a "
+                        f"numeric id; got {value!r}."
+                    )
+                    and no_errors
+                )
+        return no_errors
+
+    def _warn_asset_feature_version(self) -> None:
+        """Warn when 2.7 asset features are used on an older declared version."""
+        try:
+            version = float(self.sm.system.get("spec_version"))
+        except (TypeError, ValueError):
+            return  # already reported by _validate_system
+        if version < ASSET_FEATURE_MIN_VERSION:
+            self.logger.warning(
+                f"Asset uri/inline kinds and owner/group/mode/sha256 require "
+                f"spec_version {ASSET_FEATURE_MIN_VERSION}; this spec declares "
+                f"{version}. Update the spec version and upgrade nb-wrangler."
+            )
 
     def _validate_system(self) -> bool:
         no_errors = True

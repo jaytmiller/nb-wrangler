@@ -99,6 +99,9 @@ _OVERRIDES_SCHEMA: dict[str, Any] = {
     "repositories": ["url", "ref", "ignore"],
     "refdata_dependencies": ["install_files", "other_variables", "remote_data"],
     "environment_vars": None,
+    # Assets overrides replace the whole list (full-replacement semantics,
+    # like the package lists); the assets property already read them.
+    "assets": None,
     "override_pip_versions": [],
     # Package-list overrides: when present under dev_overrides these *replace* the
     # top-level list entirely (full-replacement semantics). Whitelisted here so
@@ -1074,12 +1077,14 @@ class SpecManager(
             "manager",
         ],
         "repositories": ["url", "ref", "ignore"],
-        # Assets supports two syntaxes:
-        # 1) Flat list of dicts with keys repo, ref, source, destination (and optional contents_only).
-        #    Example: [{"repo":"...","ref":"main","source":"/a/","destination":"/b"}]
-        # 2) Grouped entries where 'items' is a sub-list sharing common repo/ref.
-        #    Each item in the list must have at least source and destination keys,
-        #    with optional contents_only. The parent entry provides inherited repo/ref values.
+        # Assets is the spec-driven copy list. Each flattened entry declares
+        # exactly one kind: repo (git source; 2.0), uri (http(s) download that
+        # must carry a sha256 pin; 2.7), or inline (literal file content,
+        # pinned by construction; 2.7). owner/group/mode are optional install
+        # metadata applied at the fixed asset install point (2.7); when unset,
+        # ownership stays whatever the copying user produces (historically
+        # jovyan:users) and mode stays umask-default. Grouped parents carry
+        # only repo/ref/items; inheritance happens in flatten_asset_entries.
         "assets": [
             {
                 "repo": None,
@@ -1087,6 +1092,13 @@ class SpecManager(
                 "source": None,
                 "destination": None,
                 "contents_only": None,
+                "items": None,
+                "owner": None,
+                "group": None,
+                "mode": None,
+                "sha256": None,
+                "uri": None,
+                "inline": None,
             }
         ],
         "refdata_dependencies": ["install_files", "other_variables", "remote_data"],

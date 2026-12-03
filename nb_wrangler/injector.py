@@ -266,7 +266,16 @@ class SpiInjector(WranglerLoggable, WranglerEnvable):
     def _stage_and_build_asset_command(
         self, idx: int, asset: dict, assets_dir: Path
     ) -> list[str]:
-        """Stage a single asset into assets_dir and generate its shell commands."""
+        """Stage a single asset into assets_dir and generate its shell commands.
+
+        Dispatches on the asset kind: ``inline`` (literal content), ``uri``
+        (hash-pinned download), or ``repo`` (git source, the historical form).
+        """
+        if "inline" in asset:
+            return self._stage_and_build_inline_asset(idx, asset, assets_dir)
+        if "uri" in asset:
+            return self._stage_and_build_uri_asset(idx, asset, assets_dir)
+
         repo_url, ref = asset.get("repo"), asset.get("ref")
         source, destination = asset.get("source"), asset.get("destination")
         if not repo_url or not source or not destination:
@@ -291,7 +300,7 @@ class SpiInjector(WranglerLoggable, WranglerEnvable):
 
         if is_glob:
             return self._stage_and_build_glob_asset(
-                idx, source, destination, matched_paths, stage_item_dir
+                idx, asset, source, destination, matched_paths, stage_item_dir
             )
 
         src_path = matched_paths[0]
@@ -306,15 +315,81 @@ class SpiInjector(WranglerLoggable, WranglerEnvable):
                 or asset.get("contents_only", False)
             )
             return self._build_directory_asset_cmds(
-                idx, source, destination, rel_staged, copy_contents_only
+                idx, asset, source, destination, rel_staged, copy_contents_only
             )
         else:
             shutil.copy2(src_path, staged_dest)
-            return self._build_file_asset_cmds(idx, source, destination, rel_staged)
+            return self._build_file_asset_cmds(
+                idx, asset, source, destination, rel_staged
+            )
+
+    def _stage_and_build_uri_asset(
+        self, idx: int, asset: dict, assets_dir: Path
+    ) -> list[str]:
+        """Download a hash-pinned uri asset into staging and build its commands.
+
+        The content digest is verified here, at injection (stage) time, not at
+        container build time: what lands in the build context is byte-pinned.
+        """
+        url, destination = asset.get("uri"), asset.get("destination")
+        expected = asset.get("sha256")
+        if not isinstance(url, str) or not isinstance(destination, str):
+            self.logger.warning(
+                f"Asset item {idx} uri kind missing required fields. Skipping."
+            )
+            return []
+        self.logger.info(f"Processing asset {idx + 1}: uri {url} -> {destination}")
+        stage_item_dir = assets_dir / f"asset_{idx}"
+        stage_item_dir.mkdir(parents=True, exist_ok=True)
+        downloaded = utils.robust_get(url, cwd=str(stage_item_dir))
+        if not utils.sha256_verify_file(str(downloaded), expected or ""):
+            raise RuntimeError(
+                f"Asset uri {url} failed sha256 verification against {expected}."
+            )
+        name = Path(downloaded).name
+        rel_staged = f"assets/asset_{idx}/{name}"
+        return self._build_file_asset_cmds(idx, asset, name, destination, rel_staged)
+
+    def _stage_and_build_inline_asset(
+        self, idx: int, asset: dict, assets_dir: Path
+    ) -> list[str]:
+        """Write literal inline asset content into staging and build commands."""
+        content, destination = asset.get("inline"), asset.get("destination")
+        if not isinstance(content, str) or not isinstance(destination, str):
+            self.logger.warning(
+                f"Asset item {idx} inline kind missing required fields. Skipping."
+            )
+            return []
+        self.logger.info(f"Processing asset {idx + 1}: inline content -> {destination}")
+        stage_item_dir = assets_dir / f"asset_{idx}"
+        stage_item_dir.mkdir(parents=True, exist_ok=True)
+        name = Path(destination.rstrip("/")).name
+        staged_dest = stage_item_dir / name
+        staged_dest.write_text(content)
+        rel_staged = f"assets/asset_{idx}/{name}"
+        return self._build_file_asset_cmds(idx, asset, name, destination, rel_staged)
+
+    def _asset_ownership_lines(self, asset: dict, target: str) -> list[str]:
+        """Ownership/mode lines applied after the copy, when declared.
+
+        No chown/chmod is emitted when the author declared none, preserving
+        historical behavior (files arrive owned by the copying user). chown/
+        chmod run recursively so directory assets carry their metadata down
+        the tree.
+        """
+        lines = []
+        if "owner" in asset or "group" in asset:
+            owner = asset.get("owner") or "root"
+            group = asset.get("group") or "root"
+            lines.append(f'chown -R "{owner}:{group}" "{target}"')
+        if "mode" in asset:
+            lines.append(f'chmod -R "{asset.get("mode")}" "{target}"')
+        return lines
 
     def _stage_and_build_glob_asset(
         self,
         idx: int,
+        asset: dict,
         source: str,
         destination: str,
         matched_paths: list[Path],
@@ -337,12 +412,14 @@ class SpiInjector(WranglerLoggable, WranglerEnvable):
             else:
                 shutil.copy2(src_path, staged_dest)
                 script_lines.append(f'cp "{rel_staged}" "{destination}/"')
+        script_lines.extend(self._asset_ownership_lines(asset, f"{destination}/"))
         script_lines.append("")
         return script_lines
 
     def _build_directory_asset_cmds(
         self,
         idx: int,
+        asset: dict,
         source: str,
         destination: str,
         rel_staged: str,
@@ -354,31 +431,44 @@ class SpiInjector(WranglerLoggable, WranglerEnvable):
         else:
             cp_cmd = f'cp -r "{rel_staged}" "{destination}/"'
 
-        return [
-            f"# Asset {idx}: directory {source} -> {destination}",
-            f'echo "Installing asset directory {rel_staged} to {destination}..."',
-            f'mkdir -p "{destination}"',
-            cp_cmd,
-            "",
-        ]
+        return (
+            [
+                f"# Asset {idx}: directory {source} -> {destination}",
+                f'echo "Installing asset directory {rel_staged} to {destination}..."',
+                f'mkdir -p "{destination}"',
+                cp_cmd,
+            ]
+            + self._asset_ownership_lines(asset, f"{destination}/")
+            + [""]
+        )
 
     def _build_file_asset_cmds(
-        self, idx: int, source: str, destination: str, rel_staged: str
+        self,
+        idx: int,
+        asset: dict,
+        source: str,
+        destination: str,
+        rel_staged: str,
     ) -> list[str]:
         """Generate bash lines to install a single file asset."""
         if source.endswith("/") or destination.endswith("/"):
             mkdir_target = f'mkdir -p "{destination}"'
             cp_cmd = f'cp "{rel_staged}" "{destination}/"'
+            ownership_target = f"{destination}/"
         else:
             mkdir_target = f'mkdir -p "$(dirname "{destination}")"'
             cp_cmd = f'cp "{rel_staged}" "{destination}"'
-        return [
-            f"# Asset {idx}: file {source} -> {destination}",
-            f'echo "Installing asset file {rel_staged} to {destination}..."',
-            mkdir_target,
-            cp_cmd,
-            "",
-        ]
+            ownership_target = destination
+        return (
+            [
+                f"# Asset {idx}: file {source} -> {destination}",
+                f'echo "Installing asset file {rel_staged} to {destination}..."',
+                mkdir_target,
+                cp_cmd,
+            ]
+            + self._asset_ownership_lines(asset, ownership_target)
+            + [""]
+        )
 
     def _write_assets_script(
         self, assets_sh_file: Path, script_lines: list[str]

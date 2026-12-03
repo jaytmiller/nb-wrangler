@@ -1,4 +1,6 @@
 from pathlib import Path
+import hashlib
+
 import pytest
 
 from nb_wrangler.config import WranglerConfig, set_args_config
@@ -733,3 +735,152 @@ def test_grouped_assets_empty_items_list(tmp_path: Path):
     assert (
         len(result) == 1
     ), f"The empty group entry should produce zero items; only the standalone flat one remains. Got: {result}"
+
+
+# ---------------- 2.7: ownership/mode metadata and new source kinds ----------
+
+
+def _inject(assets_spec, tmp_path: Path) -> str:
+    """Run injection for the given asset list and return the script text."""
+    environments_dir = tmp_path / "environments"
+    environments_dir.mkdir()
+    injector = SpiInjector(
+        repo_manager=DummyRepoManager(tmp_path / "repo"),
+        spec_manager=DummySpecManager(assets_spec),
+    )
+    injector.environments_path = environments_dir
+    injector._inject_assets()
+    return (environments_dir / "install-assets.sh").read_text()
+
+
+class TestOwnershipAndMode:
+    def test_owner_group_mode_emitted_for_file_asset(self, tmp_path: Path):
+        repo_dir = tmp_path / "repo"
+        repo_dir.mkdir()
+        (repo_dir / "tool.sh").write_text("#!/bin/bash\necho hi\n")
+        content = _inject(
+            [
+                {
+                    "repo": "https://github.com/example/repo.git",
+                    "ref": "main",
+                    "source": "tool.sh",
+                    "destination": "/usr/local/bin/tool.sh",
+                    "owner": "root",
+                    "group": "root",
+                    "mode": "0755",
+                }
+            ],
+            tmp_path,
+        )
+        assert 'chown -R "root:root" "/usr/local/bin/tool.sh"' in content
+        assert 'chmod -R "0755" "/usr/local/bin/tool.sh"' in content
+
+    def test_no_ownership_lines_when_undeclared(self, tmp_path: Path):
+        repo_dir = tmp_path / "repo"
+        repo_dir.mkdir()
+        (repo_dir / "thing.txt").write_text("x")
+        content = _inject(
+            [
+                {
+                    "repo": "https://github.com/example/repo.git",
+                    "ref": "main",
+                    "source": "thing.txt",
+                    "destination": "/opt/thing/thing.txt",
+                }
+            ],
+            tmp_path,
+        )
+        assert "chown" not in content
+        assert "chmod" not in content
+
+    def test_mode_only_does_not_force_chown(self, tmp_path: Path):
+        repo_dir = tmp_path / "repo"
+        repo_dir.mkdir()
+        (repo_dir / "thing.txt").write_text("x")
+        content = _inject(
+            [
+                {
+                    "repo": "https://github.com/example/repo.git",
+                    "ref": "main",
+                    "source": "thing.txt",
+                    "destination": "/opt/thing/thing.txt",
+                    "mode": "0640",
+                }
+            ],
+            tmp_path,
+        )
+        assert 'chmod -R "0640"' in content
+        assert "chown" not in content
+
+
+class TestInlineAsset:
+    def test_inline_content_staged_and_installed(self, tmp_path: Path):
+        content = _inject(
+            [
+                {
+                    "inline": "#!/bin/bash -eu\necho base\n",
+                    "destination": "/opt/environments/base-init.sh",
+                    "mode": "0755",
+                }
+            ],
+            tmp_path,
+        )
+        assert (
+            'cp "assets/asset_0/base-init.sh" "/opt/environments/base-init.sh"'
+            in content
+        )
+        assert 'chmod -R "0755"' in content
+        staged = tmp_path / "environments" / "assets" / "asset_0" / "base-init.sh"
+        assert staged.read_text() == "#!/bin/bash -eu\necho base\n"
+
+
+class TestUriAsset:
+    def _fake_robust_get(self, payload: bytes):
+        def fake(url, cwd=".", **kwargs):
+            out = Path(cwd) / Path(url).name
+            out.write_bytes(payload)
+            return out
+
+        return fake
+
+    def test_uri_asset_verified_and_staged(self, tmp_path: Path, monkeypatch):
+        import nb_wrangler.injector as injector_module
+
+        payload = b"hello uri"
+        digest = hashlib.sha256(payload).hexdigest()
+        monkeypatch.setattr(
+            injector_module.utils, "robust_get", self._fake_robust_get(payload)
+        )
+        content = _inject(
+            [
+                {
+                    "uri": "https://example.com/payload.bin",
+                    "sha256": digest,
+                    "destination": "/opt/payload.bin",
+                }
+            ],
+            tmp_path,
+        )
+        assert 'cp "assets/asset_0/payload.bin" "/opt/payload.bin"' in content
+        staged = tmp_path / "environments" / "assets" / "asset_0" / "payload.bin"
+        assert staged.read_bytes() == payload
+
+    def test_uri_hash_mismatch_raises(self, tmp_path: Path, monkeypatch):
+        import nb_wrangler.injector as injector_module
+
+        monkeypatch.setattr(
+            injector_module.utils,
+            "robust_get",
+            self._fake_robust_get(b"tampered"),
+        )
+        with pytest.raises(RuntimeError):
+            _inject(
+                [
+                    {
+                        "uri": "https://example.com/payload.bin",
+                        "sha256": "0" * 64,
+                        "destination": "/opt/payload.bin",
+                    }
+                ],
+                tmp_path,
+            )
