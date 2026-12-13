@@ -129,7 +129,9 @@ class NotebookWrangler(
 
     @property
     def pip_packages(self) -> list[str]:
-        """Use compiled packages if available, otherwise from spec output."""
+        """Pip packages to install: exactly the pinned lines recorded in the
+        spec's ``out.pip_compiler_output`` section.  This is the version
+        stability contract that keeps ``--reinstall`` faithful to the spec."""
         output = self.spec_manager.get_output_data("pip_compiler_output")
         return output.splitlines() if output else []
 
