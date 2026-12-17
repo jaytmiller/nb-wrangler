@@ -86,6 +86,98 @@ class TestListSpecs:
         assert len(result) == 2
 
 
+def _ghcr_page(payload, next_url=None, url="https://ghcr.io/v2/myrepo/tags/list"):
+    """Fake requests.Response shaped like a GHCR V2 API page."""
+    resp = MagicMock()
+    resp.json.return_value = payload
+    resp.url = url
+    resp.links = {"next": {"url": next_url}} if next_url else {}
+    return resp
+
+
+class TestListGhcrTags:
+    def test_follows_link_header_pagination(self, tmp_path):
+        from nb_wrangler import registry as registry_mod
+
+        set_args_config(WranglerConfig(workflows=[], repos_dir=tmp_path / "repos"))
+        rm = _make_manager_with_mocks(tmp_path)
+
+        pages = [
+            _ghcr_page({"token": "tok"}),
+            _ghcr_page(
+                {"name": "myrepo", "tags": ["nbs_a", "nbs_b"]},
+                "https://ghcr.io/v2/myrepo/tags/list?n=2&last=nbs_b",
+            ),
+            _ghcr_page({"name": "myrepo", "tags": ["nbs_c"]}),
+        ]
+        with patch.object(registry_mod.requests, "get", side_effect=pages) as mock_get:
+            tags = rm._list_ghcr_tags("myrepo")
+
+        assert tags == ["nbs_a", "nbs_b", "nbs_c"]
+        assert [c.args[0] for c in mock_get.call_args_list] == [
+            "https://ghcr.io/token?scope=repository:myrepo:pull",
+            "https://ghcr.io/v2/myrepo/tags/list",
+            "https://ghcr.io/v2/myrepo/tags/list?n=2&last=nbs_b",
+        ]
+        assert mock_get.call_args_list[1].kwargs["headers"] == {
+            "Authorization": "Bearer tok"
+        }
+
+    def test_relative_next_url_is_resolved(self, tmp_path):
+        """GHCR issues relative Link URLs; they must be made absolute."""
+        from nb_wrangler import registry as registry_mod
+
+        set_args_config(WranglerConfig(workflows=[], repos_dir=tmp_path / "repos"))
+        rm = _make_manager_with_mocks(tmp_path)
+
+        next_url = "/v2/myrepo/tags/list?last=nbs_b&n=0"
+        pages = [
+            _ghcr_page({"token": "tok"}),
+            _ghcr_page({"name": "myrepo", "tags": ["nbs_a", "nbs_b"]}, next_url),
+            _ghcr_page(
+                {"name": "myrepo", "tags": ["nbs_c"]},
+                url=f"https://ghcr.io{next_url}",
+            ),
+        ]
+        with patch.object(registry_mod.requests, "get", side_effect=pages) as mock_get:
+            tags = rm._list_ghcr_tags("myrepo")
+
+        assert tags == ["nbs_a", "nbs_b", "nbs_c"]
+        assert mock_get.call_args_list[2].args[0] == f"https://ghcr.io{next_url}"
+
+    def test_repeated_next_url_terminates(self, tmp_path):
+        """A registry cycling the same next URL must not loop forever."""
+        from nb_wrangler import registry as registry_mod
+
+        set_args_config(WranglerConfig(workflows=[], repos_dir=tmp_path / "repos"))
+        rm = _make_manager_with_mocks(tmp_path)
+
+        next_url = "/v2/myrepo/tags/list?last=nbs_b&n=0"
+        pages = [
+            _ghcr_page({"token": "tok"}),
+            _ghcr_page({"name": "myrepo", "tags": ["nbs_a"]}, next_url),
+            _ghcr_page({"name": "myrepo", "tags": ["nbs_b"]}, next_url),
+        ]
+        with patch.object(registry_mod.requests, "get", side_effect=pages) as mock_get:
+            tags = rm._list_ghcr_tags("myrepo")
+
+        assert tags == ["nbs_a", "nbs_b"]
+        assert mock_get.call_count == 3
+
+    def test_null_tags_page_returns_empty(self, tmp_path):
+        from nb_wrangler import registry as registry_mod
+
+        set_args_config(WranglerConfig(workflows=[], repos_dir=tmp_path / "repos"))
+        rm = _make_manager_with_mocks(tmp_path)
+
+        pages = [
+            _ghcr_page({"token": "tok"}),
+            _ghcr_page({"name": "myrepo", "tags": None}),
+        ]
+        with patch.object(registry_mod.requests, "get", side_effect=pages):
+            assert rm._list_ghcr_tags("myrepo") == []
+
+
 class TestCatSpec:
     def test_happy_path(self, tmp_path):
         set_args_config(WranglerConfig(workflows=[], repos_dir=tmp_path / "repos"))

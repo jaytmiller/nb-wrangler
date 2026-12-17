@@ -3,6 +3,7 @@
 import subprocess
 import fnmatch
 from typing import Optional
+from urllib.parse import urljoin
 
 import requests
 
@@ -240,19 +241,44 @@ class RegistryManager(WranglerConfigurable, WranglerLoggable, WranglerEnvable):
         return []
 
     def _list_ghcr_tags(self, repository: str) -> list[str]:
-        """List tags from GHCR using the V2 API."""
-        # Public images on GHCR can be listed by getting a temporary token
+        """List all tags from GHCR using the V2 API, following pagination.
+
+        The registry pages the tags list via ``Link: ...; rel="next"``
+        headers; a single request only sees the first page, silently
+        dropping any tags beyond it (so ``--docker-list`` globs can miss
+        matches).  GHCR issues *relative* next URLs, so each link is
+        resolved against the response URL; a seen-URL guard stops the
+        walk if the registry ever cycles.
+        """
+        headers = {"Authorization": f"Bearer {self._ghcr_pull_token(repository)}"}
+        tags: list[str] = []
+        seen: set[str] = set()
+        url: Optional[str] = f"https://ghcr.io/v2/{repository}/tags/list"
+        while url and url not in seen:
+            seen.add(url)
+            resp = requests.get(url, headers=headers, timeout=10)
+            resp.raise_for_status()
+            tags.extend(resp.json().get("tags") or [])
+            url = self._next_page_url(resp)
+        return tags
+
+    def _ghcr_pull_token(self, repository: str) -> Optional[str]:
+        """Get an anonymous pull token for a GHCR repository."""
         token_url = f"https://ghcr.io/token?scope=repository:{repository}:pull"
         resp = requests.get(token_url, timeout=10)
         resp.raise_for_status()
-        token = resp.json().get("token")
+        return resp.json().get("token")
 
-        tags_url = f"https://ghcr.io/v2/{repository}/tags/list"
-        resp = requests.get(
-            tags_url, headers={"Authorization": f"Bearer {token}"}, timeout=10
-        )
-        resp.raise_for_status()
-        return resp.json().get("tags", [])
+    @staticmethod
+    def _next_page_url(resp: requests.Response) -> Optional[str]:
+        """Return the absolute URL of the next GHCR tags page, if any.
+
+        GHCR's ``Link`` headers carry *relative* next URLs (e.g.
+        ``/v2/<repo>/tags/list?last=...``), which must be resolved
+        against the response URL before they can be requested.
+        """
+        next_url = resp.links.get("next", {}).get("url")
+        return urljoin(resp.url, next_url) if next_url else None
 
     def _extract_file(self, container_id: str, path: str) -> Optional[str]:
         """Helper to extract a single file from a container."""
