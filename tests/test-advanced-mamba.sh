@@ -42,7 +42,7 @@ python -c "import toml"
 echo "--- INLINE SPEC TEST PASSED ---"
 
 # 4. Clean up the inline environment
-$NBW_CMD deactivate
+source "$NBW_CMD" deactivate
 $NBW_CMD sample-specs/inline-mamba-spec.yaml --env-delete
 
 echo "--- TESTING URI (LOCAL FILE) SPEC ---"

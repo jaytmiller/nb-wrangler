@@ -81,6 +81,12 @@ bootstrap() {
     # If we have a spec, try to resolve BEFORE we do much else,
     # but we might need to install micromamba first to get yq if not on system.
 
+    if [ -d "${NBW_MM}/envs/${NBW_WRANGLER_ENV}/conda-meta" ] &&
+        { [ -x "${NBW_MM}/bin/micromamba" ] || [ -x "${NBW_MM}/bin/mamba" ]; }; then
+        echo "Warning: nb-wrangler live environment is already installed; skipping bootstrap."
+        return 0
+    fi
+
     rm -rf "${NBW_MM}"
     install_micromamba
 
