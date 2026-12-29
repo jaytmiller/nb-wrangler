@@ -22,6 +22,8 @@ ASSET_FEATURE_MIN_VERSION = 2.7
 # ``base.spec.spec_sha256`` (matching ``canonical_spec_sha256`` output).
 IMAGE_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 SPEC_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+COMMIT_RE = re.compile(r"[0-9a-fA-F]{40}")
+VCS_URL_RE = re.compile(r"(?:git\+|git://|git@)\S+")
 
 # Asset install-metadata formats: octal mode and POSIX-ish user/group names
 # (numeric uid/gid permitted, matching docker-stacks convention).
@@ -41,10 +43,16 @@ class SpecValidator(WranglerLoggable):
 
     def validate(self) -> bool:
         """Perform comprehensive validation on the loaded specification."""
+        if not self._validate_schema():
+            return False
+        return self._validate_production_if_requested()
+
+    def _validate_schema(self) -> bool:
+        """Validate only the spec schema, without production provenance I/O."""
         if not self.sm._spec:
             return self.logger.error("Spec did not loaded / defined, cannot validate.")
 
-        validated = (
+        return (
             self._validate_top_level_structure()
             and self._validate_dev_overrides_section()
             and self._validate_environment_spec()
@@ -57,7 +65,266 @@ class SpecValidator(WranglerLoggable):
             and self._validate_nb_wrangler_section()
             and self._validate_chain_sections()
         )
-        return validated
+
+    def _production_requested(self) -> bool:
+        """Return whether this manager captured a production chain run."""
+        requested = getattr(self.sm, "_production_validation_requested", None)
+        if isinstance(requested, bool):
+            return requested
+        # Compatibility with lightweight validator test doubles.
+        config = getattr(self.sm, "config", None)
+        if getattr(config, "dev", False) is True:
+            return False
+        workflows = getattr(config, "workflows", []) or []
+        if not isinstance(workflows, (list, tuple, set, frozenset)):
+            workflows = []
+        if {"reinstall", "data_reinstall"}.intersection(workflows):
+            return True
+        return getattr(config, "prod", False) is True
+
+    def _validate_production_if_requested(self) -> bool:
+        if not self._production_requested():
+            return True
+        return self._validate_production()
+
+    def _validate_production(self) -> bool:
+        """Validate production-only chain rules without performing I/O."""
+        if not ("root_image" in self.sm._spec or "base" in self.sm._spec):
+            return True
+        no_errors = True
+        if "root_image" in self.sm._spec:
+            no_errors = self._validate_production_root_inputs() and no_errors
+        if "base" in self.sm._spec:
+            no_errors = self._validate_production_base_spec() and no_errors
+            no_errors = self._validate_mission_ownership() and no_errors
+        no_errors = self._validate_production_vcs_inputs() and no_errors
+        return no_errors
+
+    def _validate_production_root_inputs(self) -> bool:
+        """Require both root image stages to be pinned in production."""
+        no_errors = self._validate_root_image_section()
+        root = self.sm._spec.get("root_image") or {}
+        if isinstance(root, dict) and not root.get("micromamba"):
+            no_errors = (
+                self.logger.error(
+                    "Production unified root specs require a pinned micromamba input."
+                )
+                and no_errors
+            )
+        return no_errors
+
+    def _validate_production_base_spec(self) -> bool:
+        """Require an immutable, hashed base-spec pointer in production."""
+        base = self.sm._spec.get("base") or {}
+        block = base.get("spec") if isinstance(base, dict) else {}
+        if not isinstance(block, dict):
+            return True  # The schema check reports malformed blocks.
+        no_errors = True
+        ref = block.get("ref")
+        if not isinstance(ref, str) or not COMMIT_RE.fullmatch(ref):
+            no_errors = (
+                self.logger.error(
+                    "Production mission specs require 'base.spec.ref' to be "
+                    "a full 40-character commit hash."
+                )
+                and no_errors
+            )
+        hash_value = block.get("spec_sha256")
+        if not isinstance(hash_value, str) or not SPEC_SHA256_RE.fullmatch(hash_value):
+            no_errors = (
+                self.logger.error(
+                    "Production mission specs require 'base.spec.spec_sha256' "
+                    "to be a bare 64-character hex digest."
+                )
+                and no_errors
+            )
+        return no_errors
+
+    def _validate_mission_ownership(self) -> bool:
+        """Reject base aliases and legacy common inputs in mission specs."""
+        header = self.sm.header
+        out = self.sm._spec.get("out") or {}
+        base_names = {"base", "python", "python3"}
+        if (
+            header.get("environment_name") in base_names
+            or header.get("kernel_name") in base_names
+            or out.get("kernel_name") in base_names
+        ):
+            return self.logger.error(
+                "Production mission specs must define a distinct mission "
+                "environment, not the base environment."
+            )
+        no_errors = True
+        for key in ("common_mamba_packages", "common_pip_packages"):
+            if self.sm._spec.get(key):
+                no_errors = (
+                    self.logger.error(
+                        f"Production mission spec cannot use base-owned '{key}'."
+                    )
+                    and no_errors
+                )
+        return no_errors
+
+    def _require_commit_ref(self, ref, description: str) -> bool:
+        if isinstance(ref, str) and COMMIT_RE.fullmatch(ref):
+            return True
+        return self.logger.error(
+            f"Production input '{description}' must be a full commit hash."
+        )
+
+    def _validate_production_vcs_inputs(self) -> bool:
+        """Reject floating repository, asset, and package VCS inputs."""
+        no_errors = True
+        repositories = self.sm._spec.get("repositories") or {}
+        if isinstance(repositories, dict):
+            for name, repo in repositories.items():
+                if isinstance(repo, dict) and repo.get("url"):
+                    no_errors = self._require_commit_ref(
+                        repo.get("ref"), f"repositories.{name}.ref"
+                    ) and no_errors
+        system = self.sm._spec.get("system") or {}
+        for section in ("spi", "nb-wrangler"):
+            block = system.get(section) or {}
+            if isinstance(block, dict) and block.get("repo"):
+                no_errors = self._require_commit_ref(
+                    block.get("ref"), f"system.{section}.ref"
+                ) and no_errors
+        # Output repositories are production inputs during reinstall too.
+        out = self.sm._spec.get("out") or {}
+        output_repos = out.get("repositories") or {}
+        if isinstance(output_repos, dict):
+            for name, repo in output_repos.items():
+                if isinstance(repo, dict) and repo.get("url"):
+                    no_errors = self._require_commit_ref(
+                        repo.get("ref"), f"out.repositories.{name}.ref"
+                    ) and no_errors
+        from .spec_manager import SpecManager
+
+        assets = SpecManager.flatten_asset_entries(self.sm._spec.get("assets") or [])
+        for index, asset in enumerate(assets):
+            if asset.get("repo"):
+                no_errors = self._require_commit_ref(
+                    asset.get("ref"), f"assets[{index}].ref"
+                ) and no_errors
+        package_fields = (
+            "extra_mamba_packages",
+            "common_mamba_packages",
+            "extra_pip_packages",
+            "common_pip_packages",
+            "override_pip_versions",
+        )
+        for field in package_fields:
+            for index, package in enumerate(self.sm._spec.get(field) or []):
+                no_errors = self._validate_vcs_text(
+                    package, f"{field}[{index}]"
+                ) and no_errors
+        inline = getattr(self.sm, "inline_mamba_spec", None)
+        if inline is not None:
+            no_errors = self._validate_vcs_text(inline, "inline_mamba_spec") and no_errors
+        for field in ("mamba_spec", "pip_compiler_output"):
+            no_errors = self._validate_vcs_text(
+                out.get(field), f"out.{field}"
+            ) and no_errors
+        environment_spec = self.sm._spec.get("environment_spec")
+        if environment_spec is not None:
+            no_errors = self._validate_vcs_text(
+                environment_spec, "environment_spec"
+            ) and no_errors
+        return no_errors
+
+    def _validate_vcs_text(self, value, description: str) -> bool:
+        """Recursively check VCS URLs in a package or compiled spec string."""
+        if isinstance(value, dict):
+            no_errors = True
+            for key, item in value.items():
+                no_errors = self._validate_vcs_text(
+                    item, f"{description}.{key}"
+                ) and no_errors
+            return no_errors
+        if isinstance(value, (list, tuple)):
+            no_errors = True
+            for index, item in enumerate(value):
+                no_errors = self._validate_vcs_text(
+                    item, f"{description}[{index}]"
+                ) and no_errors
+            return no_errors
+        if not isinstance(value, str):
+            return True
+        no_errors = True
+        for match in VCS_URL_RE.finditer(value):
+            token = match.group(0).rstrip(";,)]}")
+            ref = token.rsplit("@", 1)[-1] if "@" in token else ""
+            if not COMMIT_RE.fullmatch(ref):
+                no_errors = (
+                    self.logger.error(
+                        f"Production VCS input '{description}' must be pinned "
+                        "to a full commit hash."
+                    )
+                    and no_errors
+                )
+        return no_errors
+
+    def _validate_mission_separation(self, base_sm) -> bool:
+        """Reject copied base environment definitions and lock state."""
+        mission_env = self._chain_environment_name(self.sm)
+        base_env = self._chain_environment_name(base_sm)
+        no_errors = True
+        if mission_env and mission_env == base_env:
+            no_errors = (
+                self.logger.error(
+                    "Mission and base specs must use distinct environment names."
+                )
+                and no_errors
+            )
+        mission_out = self.sm._spec.get("out") or {}
+        base_out = base_sm._spec.get("out") or {}
+        for key in ("mamba_spec", "mamba_locks", "mamba_package_map"):
+            if (
+                mission_out.get(key)
+                and base_out.get(key)
+                and mission_out[key] == base_out[key]
+            ):
+                no_errors = (
+                    self.logger.error(
+                        f"Mission spec cannot redefine the base '{key}'."
+                    )
+                    and no_errors
+                )
+        mission_kernel = mission_out.get("kernel_name")
+        base_kernel = base_out.get("kernel_name")
+        if mission_kernel and mission_kernel == base_kernel:
+            no_errors = (
+                self.logger.error(
+                    "Mission spec cannot reuse the base kernel/environment."
+                )
+                and no_errors
+            )
+        for attr in ("environment_spec", "inline_mamba_spec"):
+            mission_value = getattr(self.sm, attr, None)
+            base_value = getattr(base_sm, attr, None)
+            if mission_value is not None and mission_value == base_value:
+                no_errors = (
+                    self.logger.error(
+                        f"Mission spec cannot redefine the base '{attr}'."
+                    )
+                    and no_errors
+                )
+        return no_errors
+
+    @staticmethod
+    def _chain_environment_name(sm) -> str | None:
+        header = sm.header
+        if header.get("environment_name"):
+            return header["environment_name"]
+        kernel = header.get("kernel_name")
+        if not kernel:
+            inline = getattr(sm, "inline_mamba_spec", None) or {}
+            kernel = inline.get("name")
+        if not kernel:
+            kernel = (sm._spec.get("out") or {}).get("kernel_name")
+        if kernel in ("python", "python3"):
+            return "base"
+        return kernel or header.get("image_name")
 
     def _validate_top_level_structure(self) -> bool:
         """Validate top-level structure."""
@@ -722,9 +989,9 @@ class SpecValidator(WranglerLoggable):
         micromamba = root_image.get("micromamba")
         if micromamba is not None:
             no_errors = (
-                self._validate_root_image_micromamba(micromamba, allowed["micromamba"])
-                and no_errors
-            )
+            self._validate_root_image_micromamba(micromamba, allowed["micromamba"])
+            and no_errors
+        )
         return no_errors
 
     def _validate_root_image_micromamba(self, micromamba, allowed) -> bool:

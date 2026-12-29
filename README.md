@@ -49,7 +49,9 @@ automated image-build pipelines have moved to the sister repository
 whose GitHub Actions build and publish the mission images
 (`ghcr.io/spacetelescope/nb-wrangler-images`).  `nbw` still supports injecting a
 spec into the classic [science-platform-images](https://github.com/spacetelescope/science-platform-images)
-(SPI) repository layout as a transitional path for older build processes.
+(SPI) repository layout as a transitional path for older build processes. The
+`root_image` and `base` chain fields currently provide schema and validation
+support only; chain-aware curation, injection, and image builds remain pending.
 
 Two other points are worthy of note:
 

@@ -278,6 +278,11 @@ dev_overrides:
     NEW_TEST_VAR: "extra_value"   # added in dev mode
 ```
 
+> **Legacy SPI fields:** `common_mamba_packages` and `common_pip_packages`
+> remain supported for transitional SPI injection. Unified base and mission
+> specs should instead record shared packages explicitly in the appropriate
+> base or mission environment; they must not rely on an implicit common install.
+
 ### **extra_mamba_packages**
 A list of additional mamba packages required specifically by your curated kernel environment.
 

@@ -2,6 +2,7 @@
 
 import subprocess
 import fnmatch
+import json
 from typing import Optional
 from urllib.parse import urljoin
 
@@ -34,6 +35,48 @@ class RegistryManager(WranglerConfigurable, WranglerLoggable, WranglerEnvable):
             f"Failed to pull Docker image {image}.",
             f"Successfully pulled Docker image {image}.",
         )
+
+    def _verify_image_digest(self, image_ref: str, expected_digest: str) -> bool:
+        """Pull an exact image reference and verify its reported digest."""
+        if not image_ref or not image_ref.endswith("@" + expected_digest):
+            return self.logger.error("Base image reference does not match its digest.")
+        pull_result = self.env_manager.wrangler_run(
+            ["docker", "pull", image_ref],
+            check=False,
+            output_mode="uncaught",
+            timeout=PULL_TIMEOUT,
+        )
+        if pull_result.returncode != 0:
+            return self.logger.error("Failed to pull the pinned base image.")
+        inspect_result = self.env_manager.wrangler_run(
+            [
+                "docker",
+                "image",
+                "inspect",
+                "--format={{json .RepoDigests}}",
+                image_ref,
+            ],
+            check=False,
+            output_mode="separate",
+        )
+        if inspect_result.returncode != 0:
+            return self.logger.error("Failed to inspect the pinned base image.")
+        try:
+            repo_digests = json.loads(inspect_result.stdout)
+        except (TypeError, ValueError):
+            return self.logger.error("Could not read the base image digest.")
+        if not isinstance(repo_digests, list):
+            return self.logger.error("Could not read the base image digest.")
+        expected_name = image_ref.split("@", 1)[0]
+        expected_name = expected_name.rsplit(":", 1)[0] if ":" in expected_name else expected_name
+        for entry in repo_digests:
+            if not isinstance(entry, str) or "@" not in entry:
+                continue
+            name, digest = entry.rsplit("@", 1)
+            name = name.rsplit(":", 1)[0] if ":" in name else name
+            if name == expected_name and digest == expected_digest:
+                return self.logger.info("Verified pinned base image digest.")
+        return self.logger.error("Base image digest does not match base.image.digest.")
 
     def cat_spec(self, image: str, spec_path: Optional[str] = None) -> Optional[str]:
         """Extract and return the content of a spec file from a Docker image."""

@@ -18,11 +18,12 @@ Key variations of environment definition include:
 nb-wrangler mimics the approach taken by STSCI's notebook repositories in general, and to that end it
 tends to minimize the mamba environment and emphasize usage of pip packages wherever possible.
 
-One of the fundamental tasks of the wrangler is to combine dependencies coming from a variety of
-sources into both base and mission environments for a two environment science platform image.
-The mission environment is fully locked,  the base environment locking is a longterm goal 
-unrealized at this time.  The baseline image structure is now fully generic and uses the wrangler
-deployment of science-platform-images repo as we work towards retiring science-platform-images.
+The target unified image has independent base and mission environments, each
+with its own specification and lock state. At present, chained `root_image` /
+`base` fields are schema and validation inputs only; curation and injection do
+not yet consume them. Existing standalone specs can still combine dependencies
+from a variety of sources, and the legacy SPI deployment remains transitional
+while the target-owned `nb-wrangler-images` build path is implemented.
 
 Our original bias for which packages to install with mamba can be summed up as:  (1) Python itself 
 (2) Python build tools (3) non-Python libraries and tools (4) uv/pip packages includeing the wrangler
@@ -254,6 +255,11 @@ lock diff, re-test, re-stamp. Because every lock entry pins package bytes by
 hash, the patch is verifiable, not just intended.
 
 ### SPI (science-platform-images) Packages
+
+The `common_*` package fields and SPI package merging are legacy transitional
+inputs. In the target chain model, shared packages belong explicitly to either
+the base or mission environment; a mission build must not reinstall or resolve
+the base environment.
 
 As a final note,  the science platforms impose common requirements in the form of mamba and pip packages which
 are collected from selected directories on https://github.com/spacetelescope/science-platform-images.

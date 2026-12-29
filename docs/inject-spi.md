@@ -9,6 +9,11 @@
 
 ## Overview
 
+> **Transition status:** SPI injection is the legacy image-build path retained
+> for backward compatibility. New unified base and mission images are owned by
+> `nb-wrangler-images`; do not add new unified runtime files to SPI or treat
+> injected copies as independent sources of truth.
+
 Science Platform Images (SPI) Injection (`--inject-spi`) is a wrangler workflow that extracts portions of a wrangler spec and applies them to the appropriate locations within the science platform images repository to define a corresponding image build.  SPI Injection proper stops once `nb-wrangler` has completed a source code update. In essence, SPI Injection mirrors the process of transferring package and notebook requirements from Jira to an SPI repository checkout, allowing for the initiation of an image PR. From this point forward, an SPI Injection build functions as a standard SPI build.  These SPI functions (or their equivalent) are used to implement both GitHub workflows and local test/debug builds. In it's current incarnation, the artifacts injected into the repo clone are generally not saved, but the spec from which they originate is added to the built image at `/opt/environments/nbw-wrangler-spec.yaml`.
 
 ## Prerequisites
