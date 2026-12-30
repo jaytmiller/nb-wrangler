@@ -324,3 +324,67 @@ class TestResolveImageHelpers:
         with patch.object(rm, "_list_tags", side_effect=ConnectionError("no net")):
             result = rm.resolve_image("_v1")
         assert ":_v1" in result
+
+
+class TestVerifyImageDigest:
+    digest = "sha256:" + "a" * 64
+
+    def _manager(self, tmp_path, repo_digests, pull_code=0, inspect_code=0):
+        rm = _make_manager_with_mocks(tmp_path)
+        rm.logger.error.return_value = False
+        rm.logger.info.return_value = True
+        pull = MagicMock(returncode=pull_code)
+        inspect = MagicMock(returncode=inspect_code, stdout=repo_digests)
+        rm.env_manager.wrangler_run.side_effect = [pull, inspect]
+        return rm
+
+    def test_verifies_tagged_image_with_registry_port(self, tmp_path):
+        image = f"registry.example:5000/team/base:1@{self.digest}"
+        rm = self._manager(
+            tmp_path,
+            f'["registry.example:5000/team/base@{self.digest}"]',
+        )
+        assert rm._verify_image_digest(image, self.digest) is True
+
+    def test_normalizes_docker_hub_alias(self, tmp_path):
+        image = f"debian:13@{self.digest}"
+        rm = self._manager(
+            tmp_path,
+            f'["docker.io/library/debian@{self.digest}"]',
+        )
+        assert rm._verify_image_digest(image, self.digest) is True
+
+    def test_rejects_mismatched_digest(self, tmp_path):
+        image = f"example/base:1@{self.digest}"
+        other = "sha256:" + "b" * 64
+        rm = self._manager(tmp_path, f'["example/base@{other}"]')
+        assert rm._verify_image_digest(image, self.digest) is False
+
+    def test_rejects_pull_failure_without_inspect(self, tmp_path):
+        image = f"example/base:1@{self.digest}"
+        rm = self._manager(tmp_path, "[]", pull_code=1)
+        assert rm._verify_image_digest(image, self.digest) is False
+        assert rm.env_manager.wrangler_run.call_count == 1
+
+    def test_rejects_inspect_failure(self, tmp_path):
+        image = f"example/base:1@{self.digest}"
+        rm = self._manager(tmp_path, "[]", inspect_code=1)
+        assert rm._verify_image_digest(image, self.digest) is False
+
+    def test_rejects_malformed_inspect_result(self, tmp_path):
+        image = f"example/base:1@{self.digest}"
+        rm = self._manager(tmp_path, "not-json")
+        assert rm._verify_image_digest(image, self.digest) is False
+
+    def test_rejects_mismatched_reference(self, tmp_path):
+        rm = self._manager(tmp_path, "[]")
+        assert rm._verify_image_digest("example/base:1", self.digest) is False
+        rm.env_manager.wrangler_run.assert_not_called()
+
+    def test_rejects_malformed_expected_digest(self, tmp_path):
+        rm = self._manager(tmp_path, "[]")
+        bad_digest = "sha256:not-a-digest"
+        assert (
+            rm._verify_image_digest(f"example/base@{bad_digest}", bad_digest) is False
+        )
+        rm.env_manager.wrangler_run.assert_not_called()

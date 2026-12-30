@@ -226,12 +226,19 @@ class NotebookWrangler(
 
     def _main_uncaught_core(self) -> bool:
         """Execute the complete curation workflow based on configured workflow type."""
+        self._apply_dev_mode_defaults()  # New call here
+
+        if self.spec_manager._production_preflight_required() and not (
+            self.spec_manager._validate_chain_provenance(
+                self.repo_manager, self.registry_manager
+            )
+        ):
+            return False
+
         if not self._setup_environment():
             return self.logger.error(
                 "Failed to set up internal Python environment from spec."
             )
-
-        self._apply_dev_mode_defaults()  # New call here
 
         if self.config.workflows:
             self.logger.info(f"Running workflows {self.config.workflows}.")

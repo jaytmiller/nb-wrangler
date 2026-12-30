@@ -525,15 +525,17 @@ curating with `--env-lock` (see `out.mamba_locks`).
 root_image:
   name: debian:13
   digest: sha256:d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809
-  micromamba:            # optional pinned solver stage
+  micromamba:            # required for production unified root specs
     name: mambaorg/micromamba:2.10.0
     digest: sha256:e1476182cd40eb1f7c0cfae4adec9bfd78f3d7f05c61368306abfdc8939c1198
 ```
 
 - **name**: the generic OS image (name, optional tag). Required.
 - **digest**: `sha256:<64 hex>` content digest. Required.
-- **micromamba**: optional pinned micromamba stage image (`name` + `digest`),
-  mirroring how the unified Dockerfile pins its solver binary.
+- **micromamba**: pinned micromamba stage image (`name` + `digest`), mirroring
+  how the unified Dockerfile pins its solver binary. It remains optional for
+  schema/development compatibility, but is required for production unified
+  root specs.
 
 ### **base** (base-derived / mission specs)
 
@@ -547,18 +549,18 @@ be regenerated and audited from source.
 base:
   spec:
     repo: https://github.com/spacetelescope/nb-wrangler-images.git
-    ref: main
+    ref: <full-40-character-commit>
     path: specs/unified/unified-2026.1.yaml
-    spec_sha256: 7c6466...  # bare 64-hex canonical digest (optional)
+    spec_sha256: <bare-64-hex-canonical-digest>
   image:
     name: ghcr.io/spacetelescope/nb-wrangler-images/unified:2026.1
     digest: sha256:d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809
 ```
 
 - **spec**: regeneration/audit pointer to the base wrangler spec. `repo` and
-  `path` required; `ref` optional (defaults to the repo default branch);
-  `spec_sha256` is the bare (no `sha256:` prefix) canonical digest of the
-  base spec, if recorded.
+  `path` are required. `ref` and `spec_sha256` remain optional for schema and
+  development compatibility; production mission specs require a full commit
+  ref and the bare (no `sha256:` prefix) canonical digest of the base spec.
 - **image**: the pinned base image instance. `name` and `digest`
   (`sha256:<64 hex>`) required. The digest wins at build time: it is what the
   mission `FROM` resolves to.
@@ -571,10 +573,21 @@ base:
   required-key check (they curate no notebook repositories by design).
 - Both sections require the spec to declare `spec_version` 2.6 or later;
   using them with an older declared version produces a warning.
-- **This is the schema layer only.** Through the 0.10.0 release, injection
-  and curation workflows do not yet consume `root_image`/`base`; they
-  round-trip untouched. Chain-aware injection, base image builds, and
-  FROM-digest wiring land in a follow-on release.
+- **Schema and development validation are permissive.** Plain
+  `--spec-validate` checks structure only and does not perform repository or
+  Docker I/O. Development overrides retain their existing behavior.
+- **Production chain preflight fails closed.** After mode resolution and
+  before environment setup or workflow mutations, production chain actions
+  require pinned OS and micromamba inputs for root specs, immutable
+  `base.spec` refs and canonical hashes for missions, verifies the mission
+  spec hash, and requires commit-pinned VCS inputs. The preflight loads the
+  referenced base from a clean exact-commit checkout, verifies its canonical
+  pointer hash (and any stored hash) and root inputs, checks
+  mission/base environment and lock separation, and verifies the authoritative
+  base image digest. A missing or mismatched input aborts the run.
+- **Build execution is still pending.** Chain-aware injection, curation,
+  base/mission image builds, and FROM-digest wiring remain follow-on work; the
+  preflight does not imply that those workflows are implemented end to end.
 
 Sample specs: `sample-specs/base-spec-demo.yaml` (root) and
 `sample-specs/mission-on-base-demo.yaml` (base-derived).

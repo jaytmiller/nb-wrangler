@@ -94,6 +94,53 @@ def legacy_spec_sha256(source_text: str) -> str:
     return utils.sha256_str(blanked)
 
 
+# Explicit steps which can mutate a spec, checkout, environment, or image.
+# Read-only inspection/validation flags are deliberately absent.
+_PRODUCTION_ACTION_FLAGS = frozenset(
+    {
+        "submit_for_build",
+        "inject_spi",
+        "spi_image_build",
+        "spi_inject_reqs",
+        "spi_prune_docker",
+        "spi_run_lab",
+        "spi_image_test",
+        "spi_image_scan",
+        "spec_update_hash",
+        "spec_disable_dev_overrides",
+        "spec_add",
+        "spec_reset",
+        "clone_repos",
+        "packages_compile",
+        "packages_install",
+        "packages_uninstall",
+        "env_init",
+        "env_pack",
+        "env_unpack",
+        "env_delete",
+        "env_archive_delete",
+        "env_register",
+        "env_unregister",
+        "env_compact",
+        "env_lock",
+        "data_reset_spec",
+        "data_collect",
+        "data_download",
+        "data_delete",
+        "data_update",
+        "data_unpack",
+        "data_pack",
+        "data_symlinks",
+        "data_clean_symlinks",
+        "delete_repos",
+        "docker_pull",
+        "test_all",
+        "test_imports",
+        "test_notebooks",
+    }
+)
+
+
 _OVERRIDES_SCHEMA: dict[str, Any] = {
     "test_environment_vars": None,
     "repositories": ["url", "ref", "ignore"],
@@ -134,21 +181,35 @@ class SpecManager(
         self._initial_spec_sha256 = None
         self._baseline_content_fp: str | None = None
         self._referenced_base_spec = None
-        self._production_validation_requested = self._compute_production_request()
 
         self.validator = SpecValidator(self)
 
-    def _compute_production_request(self) -> bool:
-        """Capture production intent before workflow defaults change it."""
-        if self.config.dev:
-            return False
-        workflows = getattr(self.config, "workflows", []) or []
-        return bool(
+    def _production_action_requested(self) -> bool:
+        """Return whether a workflow or explicit step was requested."""
+        if self.config.workflows or self.config.repos_clean is not None:
+            return True
+        return any(
+            getattr(self.config, flag, False) for flag in _PRODUCTION_ACTION_FLAGS
+        )
+
+    def _production_workflow_requested(self) -> bool:
+        """Return whether the resolved workflow is production-oriented."""
+        if (
             self.config.prod
-            or {"reinstall", "data_reinstall"}.intersection(workflows)
-            or getattr(self.config, "submit_for_build", False)
-            or getattr(self.config, "spi_image_build", False)
-            or os.environ.get("NBW_OVERRIDES_MODE") == "--prod"
+            or self.config.submit_for_build
+            or self.config.spi_image_build
+        ):
+            return True
+        workflows = set(self.config.workflows or [])
+        return bool(workflows - {"curation", "data_curation"})
+
+    def _production_preflight_required(self) -> bool:
+        """Whether the resolved mode and requested actions need provenance I/O."""
+        if self.config.dev or not ({"root_image", "base"} & self._spec.keys()):
+            return False
+        return (
+            self._production_action_requested()
+            and self._production_workflow_requested()
         )
 
     def _get_dev_value(self, dev_path: list[str]) -> Any:
@@ -337,95 +398,185 @@ class SpecManager(
             return f"{name}@{digest}"
         return None
 
-    def _validate_chain_provenance(self, repo_manager=None, registry_manager=None) -> bool:
+    def _validate_chain_provenance(
+        self, repo_manager=None, registry_manager=None
+    ) -> bool:
         """Run production-only chain checks, including referenced inputs."""
+        if self.config.dev or not ({"root_image", "base"} & self._spec.keys()):
+            return True
         if not self.validator._validate_production():
             return False
         if not self.base:
             return True
+        if not getattr(
+            self.config, "spec_ignore_hash", False
+        ) and not self.validate_sha256(
+            defer_repair=getattr(self.config, "spec_update_hash", False)
+        ):
+            return False
         return self._validate_referenced_base(repo_manager, registry_manager)
+
+    def _referenced_base_checkout(self, block, repo_manager) -> Path | None:
+        """Check out and validate the exact base repository before reading it."""
+        self._validate_referenced_spec_path_name(block["path"])
+        states = repo_manager.setup_repos(
+            [block["repo"]],
+            floating_mode=False,
+            repo_refs={block["repo"]: block["ref"]},
+        )
+        actual = states.get(block["repo"])
+        if not actual or actual.lower() != block["ref"].lower():
+            self.logger.error(
+                "Referenced base repository HEAD does not match base.spec.ref."
+            )
+            return None
+        repo_path = Path(repo_manager.get_repo_path(block["repo"]))
+        if not repo_manager.is_clean(repo_path):
+            self.logger.error("Referenced base repository checkout is not clean.")
+            return None
+        return self._safe_referenced_spec_path(repo_path, block["path"])
+
+    def _load_referenced_base_spec(self, base_path: Path):
+        """Load a referenced base and require the root-spec shape."""
+        base_sm = SpecManager()
+        if not base_sm.load_spec(base_path):
+            return None
+        if not base_sm.validator._validate_schema():
+            return None
+        if not base_sm.root_image or base_sm.base:
+            self.logger.error("The referenced base spec must be a root_image spec.")
+            return None
+        return base_sm
+
+    def _validate_referenced_base_content(self, base_sm, expected: str) -> bool:
+        """Verify base production inputs, hashes, and mission separation."""
+        if not base_sm.validator._validate_production():
+            return False
+        if base_sm.system.get("spec_sha256") and not base_sm.validate_sha256():
+            return False
+        actual_hash = canonical_spec_sha256(base_sm._spec, base_sm.inline_mamba_spec)
+        if actual_hash != expected:
+            self.logger.error(
+                "Referenced base spec hash does not match base.spec.spec_sha256."
+            )
+            return False
+        return self.validator._validate_mission_separation(base_sm)
+
+    def _verify_referenced_base_image(self, registry_manager) -> bool:
+        """Verify the authoritative base image without exposing input values."""
+        try:
+            if registry_manager is None:
+                from .registry import RegistryManager
+
+                registry_manager = RegistryManager()
+            base = self.base
+            if not isinstance(base, dict):
+                return self.logger.error("Base image pointer is incomplete.")
+            image = base.get("image") or {}
+            if not isinstance(image, dict) or not image.get("digest"):
+                return self.logger.error("Base image pointer is incomplete.")
+            return registry_manager._verify_image_digest(
+                self.base_image_ref, image["digest"]
+            )
+        except Exception:
+            return self.logger.error("Failed to verify the pinned base image.")
+
+    def _referenced_base_block(self):
+        """Return a complete base-spec pointer, or log why it is unusable."""
+        base = self.base
+        block = base.get("spec") if isinstance(base, dict) else {}
+        if not isinstance(block, dict) or not all(
+            block.get(field) for field in ("repo", "ref", "path", "spec_sha256")
+        ):
+            self.logger.error("Referenced base spec pointer is incomplete.")
+            return None
+        return block
+
+    def _load_and_validate_referenced_base(self, repo_manager, block):
+        """Load and verify a base spec, returning None on any failed gate."""
+        base_path = self._referenced_base_checkout(block, repo_manager)
+        if base_path is None:
+            return None
+        base_sm = self._load_referenced_base_spec(base_path)
+        if base_sm is None:
+            return None
+        if not self._validate_referenced_base_content(base_sm, block["spec_sha256"]):
+            return None
+        return base_sm
 
     def _validate_referenced_base(self, repo_manager, registry_manager) -> bool:
         """Load the pinned base spec and verify its relationship to this mission."""
+        block = self._referenced_base_block()
+        if block is None:
+            return False
         if repo_manager is None:
             from .repository import RepositoryManager
 
             repo_manager = RepositoryManager(self.config.repos_dir)
-        block = self.base["spec"]
         try:
-            states = repo_manager.setup_repos(
-                [block["repo"]],
-                floating_mode=False,
-                repo_refs={block["repo"]: block["ref"]},
-            )
-            actual = states.get(block["repo"])
-            if not actual or actual.lower() != block["ref"].lower():
-                return self.logger.error(
-                    "Referenced base repository HEAD does not match base.spec.ref."
-                )
-            repo_path = Path(repo_manager.get_repo_path(block["repo"]))
-            base_path = self._safe_referenced_spec_path(repo_path, block["path"])
-            base_sm = SpecManager()
-            if not base_sm.load_spec(base_path):
-                return False
-            if not base_sm.validator._validate_schema():
-                return False
-            if not base_sm.root_image or base_sm.base:
-                return self.logger.error(
-                    "The referenced base spec must be a root_image spec."
-                )
-            if not base_sm.validator._validate_production():
-                return False
-            expected = block["spec_sha256"]
-            actual_hash = canonical_spec_sha256(
-                base_sm._spec, base_sm.inline_mamba_spec
-            )
-            if actual_hash != expected:
-                return self.logger.error(
-                    "Referenced base spec hash does not match base.spec.spec_sha256."
-                )
-            if base_sm.system.get("spec_sha256") and not base_sm.validate_sha256():
-                return False
-            if not self.validator._validate_mission_separation(base_sm):
-                return False
-            self._referenced_base_spec = base_sm
+            base_sm = self._load_and_validate_referenced_base(repo_manager, block)
         except Exception:
             # Do not print repository URLs, file contents, or other potentially
             # sensitive values while reporting a failed provenance check.
             return self.logger.error("Failed to load the referenced base spec.")
-        if registry_manager is None:
-            from .registry import RegistryManager
-
-            registry_manager = RegistryManager()
-        image = self.base["image"]
-        return registry_manager._verify_image_digest(
-            self.base_image_ref, image["digest"]
-        )
+        if base_sm is None or not self._verify_referenced_base_image(registry_manager):
+            return False
+        self._referenced_base_spec = base_sm
+        return True
 
     @staticmethod
-    def _safe_referenced_spec_path(repo_path: Path, relative: str) -> Path:
-        """Resolve a YAML spec below *repo_path*, rejecting unsafe paths."""
-        path = Path(relative)
-        sensitive = {
+    def _referenced_path_has_sensitive_part(parts) -> bool:
+        """Return whether a path contains a sensitive file or directory name."""
+        sensitive_dirs = {".git", ".ssh", "credentials", "secret", "secrets", "private"}
+        sensitive_files = {
             ".env",
-            ".ssh",
-            "credentials",
-            "secret",
-            "secrets",
-            "private",
-            "id_rsa",
-            "id_ed25519",
+            ".env.yaml",
+            ".env.yml",
+            "credentials.yaml",
+            "credentials.yml",
+            "secret.yaml",
+            "secret.yml",
+            "secrets.yaml",
+            "secrets.yml",
+            "private.yaml",
+            "private.yml",
         }
+        for part in parts:
+            name = part.lower()
+            if (
+                name in sensitive_dirs
+                or name in sensitive_files
+                or name.startswith(".env")
+                or name.startswith(("id_rsa", "id_ed25519"))
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _validate_referenced_spec_path_name(cls, relative: str) -> Path:
+        """Validate a referenced YAML path without touching the filesystem."""
+        path = Path(relative)
         if (
             path.is_absolute()
             or ".." in path.parts
             or path.suffix not in {".yaml", ".yml"}
-            or any(part.lower() in sensitive for part in path.parts)
+            or cls._referenced_path_has_sensitive_part(path.parts)
         ):
             raise ValueError("Unsafe referenced spec path")
+        return path
+
+    @classmethod
+    def _safe_referenced_spec_path(cls, repo_path: Path, relative: str) -> Path:
+        """Resolve a YAML spec below *repo_path*, rejecting unsafe paths."""
+        path = cls._validate_referenced_spec_path_name(relative)
         root = Path(repo_path).resolve()
         candidate = (root / path).resolve()
-        candidate.relative_to(root)
+        try:
+            resolved_relative = candidate.relative_to(root)
+        except ValueError:
+            raise ValueError("Unsafe referenced spec path") from None
+        if cls._referenced_path_has_sensitive_part(resolved_relative.parts):
+            raise ValueError("Unsafe referenced spec path")
         if not candidate.is_file():
             raise FileNotFoundError("Referenced base spec does not exist")
         return candidate
