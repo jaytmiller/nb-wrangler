@@ -1,20 +1,16 @@
 """Version-stability contract for ``nbw --reinstall``.
 
-``--reinstall`` recreates an environment from the *compiled* ``out`` section
-of a wrangler spec; it must never re-resolve or float package versions:
-
-* pip packages are installed exactly as recorded (``pkg==version`` lines)
-  in ``out.pip_compiler_output``;
-* the mamba environment is created from ``out.mamba_spec`` verbatim;
-* the workflow refuses to run unless both compiled outputs exist.
-
-These tests pin that contract so a future refactor cannot silently make
-reinstalled versions drift away from the spec's ``out`` section.
+Production reinstall recreates the mamba layer from the active platform's
+recorded ``out.mamba_locks`` entry and installs pip pins from
+``out.pip_compiler_output``. It refuses missing, malformed, or incomplete
+compiled outputs rather than falling back to a loose ``out.mamba_spec`` solve.
 """
 
 import subprocess
 import textwrap
 from pathlib import Path
+
+import yaml
 from unittest.mock import MagicMock
 
 import nb_wrangler.environment as env_mod
@@ -50,6 +46,15 @@ dependencies:
   - numpy=1.26.4
 """
 
+OUT_MAMBA_LOCK = {
+    "platform": "linux-64",
+    "locked": "2026-12-01T00:00:00",
+    "packages": [
+        "https://conda.anaconda.org/conda-forge/linux-64/python-3.11.13-h1_0.conda#abc",
+        "https://conda.anaconda.org/conda-forge/linux-64/numpy-1.26.4-h1_0.conda#def",
+    ],
+}
+
 SPEC_TEMPLATE = """\
 image_spec_header:
   image_name: reinstall-versions-test
@@ -81,6 +86,11 @@ def _out_section(*keys: str) -> str:
             "  pip_compiler_output: |\n"
             + textwrap.indent(OUT_PIP_COMPILER_OUTPUT, "    ")
         )
+    if "mamba_locks" in keys:
+        sections.append(
+            "  mamba_locks:\n"
+            + textwrap.indent(yaml.safe_dump([OUT_MAMBA_LOCK], sort_keys=False), "    ")
+        )
     if not sections:
         return ""
     return "\nout:\n  kernel_name: reinstall-test\n" + "\n".join(sections)
@@ -101,7 +111,7 @@ def _make_wrangler(tmp_path, monkeypatch, spec_text, **config_kwargs):
     spec_file.write_text(spec_text)
     set_args_config(
         WranglerConfig(
-            workflows=[],
+            workflows=["reinstall"],
             spec_file=str(spec_file),
             repos_dir=tmp_path / "repos",
             output_dir=tmp_path / "output",
@@ -134,11 +144,20 @@ def _mock_env_manager(wrangler, env_exists=False):
         captured["packages"] = pip_packages
         return True
 
+    def fake_create_from_lock(env_name, lock):
+        captured["env_name"] = env_name
+        captured["lock"] = lock
+        return True
+
     create_mock = MagicMock(side_effect=fake_create)
+    lock_create_mock = MagicMock(side_effect=fake_create_from_lock)
     install_mock = MagicMock(side_effect=fake_install)
     wrangler.env_manager.create_environment = create_mock
+    wrangler.env_manager.create_environment_from_lock = lock_create_mock
+    wrangler.env_manager.environment_matches_lock = MagicMock(return_value=True)
     wrangler.env_manager.install_packages = install_mock
     captured["create_mock"] = create_mock
+    captured["lock_create_mock"] = lock_create_mock
     captured["install_mock"] = install_mock
     return captured
 
@@ -151,11 +170,17 @@ class TestReinstallGate:
         assert wrangler._run_reinstall_spec_workflow() is False
 
     def test_partial_out_section_refused(self, tmp_path, monkeypatch):
-        """One compiled output alone is not enough; both are required."""
+        """All compiled outputs, including the platform lock, are required."""
         wrangler = _make_wrangler(tmp_path, monkeypatch, _spec_with_out("mamba_spec"))
         assert wrangler._run_reinstall_spec_workflow() is False
         wrangler = _make_wrangler(
             tmp_path, monkeypatch, _spec_with_out("pip_compiler_output")
+        )
+        assert wrangler._run_reinstall_spec_workflow() is False
+        wrangler = _make_wrangler(
+            tmp_path,
+            monkeypatch,
+            _spec_with_out("mamba_spec", "pip_compiler_output"),
         )
         assert wrangler._run_reinstall_spec_workflow() is False
 
@@ -214,23 +239,55 @@ class TestPipVersionsFromOutSection:
 
 
 class TestMambaVersionsFromOutSection:
-    """The mamba side of --reinstall uses out.mamba_spec verbatim."""
+    """Production mamba creation replays the recorded platform lock."""
 
-    def test_create_environment_receives_out_mamba_spec(self, tmp_path, monkeypatch):
-        wrangler = _make_wrangler(tmp_path, monkeypatch, _spec_with_out("mamba_spec"))
+    def test_create_environment_receives_current_platform_lock(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", lambda **kwargs: "linux-64"
+        )
+        wrangler = _make_wrangler(
+            tmp_path, monkeypatch, _spec_with_out("mamba_spec", "mamba_locks")
+        )
         captured = _mock_env_manager(wrangler)
         assert wrangler._initialize_environment() is True
         assert captured["env_name"] == "reinstall-test"
-        assert captured["mamba_file"] == wrangler.spec_manager.get_output_data(
-            "mamba_spec"
-        )
+        assert captured["lock"] == OUT_MAMBA_LOCK
+        captured["create_mock"].assert_not_called()
 
-    def test_existing_environment_skips_creation(self, tmp_path, monkeypatch):
-        wrangler = _make_wrangler(tmp_path, monkeypatch, _spec_with_out("mamba_spec"))
+    def test_existing_environment_verifies_then_skips_creation(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", lambda **kwargs: "linux-64"
+        )
+        wrangler = _make_wrangler(
+            tmp_path,
+            monkeypatch,
+            _spec_with_out("mamba_spec", "mamba_locks"),
+        )
         captured = _mock_env_manager(wrangler, env_exists=True)
         assert wrangler._initialize_environment() is True
         captured["create_mock"].assert_not_called()
-        assert "mamba_file" not in captured
+        captured["lock_create_mock"].assert_not_called()
+        wrangler.env_manager.environment_matches_lock.assert_called_once_with(
+            "reinstall-test", OUT_MAMBA_LOCK
+        )
+
+    def test_missing_platform_lock_refuses_loose_create(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", lambda **kwargs: "osx-arm64"
+        )
+        wrangler = _make_wrangler(
+            tmp_path,
+            monkeypatch,
+            _spec_with_out("mamba_spec", "pip_compiler_output", "mamba_locks"),
+        )
+        captured = _mock_env_manager(wrangler)
+        assert wrangler._initialize_environment() is False
+        captured["create_mock"].assert_not_called()
+        captured["lock_create_mock"].assert_not_called()
 
 
 class TestReinstallWorkflowEndToEnd:
@@ -240,17 +297,19 @@ class TestReinstallWorkflowEndToEnd:
         wrangler = _make_wrangler(
             tmp_path,
             monkeypatch,
-            _spec_with_out("mamba_spec", "pip_compiler_output"),
+            _spec_with_out("mamba_spec", "pip_compiler_output", "mamba_locks"),
+        )
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", lambda **kwargs: "linux-64"
         )
         wrangler.spec_manager.add_sha256()  # compiled specs carry a valid hash
         captured = _mock_env_manager(wrangler)
 
         assert wrangler._run_reinstall_spec_workflow() is True
 
-        # mamba environment created from the out section, verbatim ...
-        assert captured["mamba_file"] == wrangler.spec_manager.get_output_data(
-            "mamba_spec"
-        )
+        # mamba environment created from the recorded lock, with no loose solve.
+        assert captured["lock"] == OUT_MAMBA_LOCK
+        captured["create_mock"].assert_not_called()
         # ... and the pip side installed exactly the out-section pins.
         assert captured["packages"] == OUT_PIP_COMPILER_OUTPUT.splitlines()
 

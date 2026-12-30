@@ -282,7 +282,8 @@ def parse_args():
         "entry back to @EXPLICIT form and replay it verbatim for a matching platform "
         "(no re-solve). When NOT set, curation captures nothing and instead retires "
         "this platform's recorded entry so a stale lock can never override the loose "
-        "spec; other platforms' entries are kept. Base environments are not lockable.",
+        "spec; other platforms' entries are kept. Base and mission environments "
+        "are locked independently.",
     )
     env_group.add_argument(
         "--env-compact",

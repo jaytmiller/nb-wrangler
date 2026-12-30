@@ -192,11 +192,12 @@ symlink from the notebook directory (where it is expected to run) to the globall
 
 ## Locked (Explicit) Mamba Environments
 
-By default the mamba layer is **loose**: the consolidated `out.mamba_spec`
-carries solver constraints (`python=3.13`, `setuptools<82.0.0`) and every
-install re-resolves them, so the resolved conda tree can drift between
-machines and dates. The pip layer has always been fully locked
-(`out.pip_compiler_output`); the mamba layer can now be locked too.
+During curation the mamba layer is **loose** by default: the consolidated
+`out.mamba_spec` carries solver constraints (`python=3.13`,
+`setuptools<82.0.0`) and installs re-resolve them, so the resolved conda tree
+can drift between machines and dates. The pip layer is fully locked
+(`out.pip_compiler_output`); production reinstall/build requires the mamba
+layer to be locked too.
 
 **Producing a lock (`--env-lock`, off by default).** After the environment is
 created (and *before* pip packages install, so the lock reflects the pure
@@ -216,17 +217,20 @@ out:
         - https://conda.anaconda.org/conda-forge/noarch/pip-25.0-pyhd8ed1ab_0.conda#def456
 ```
 
-**Replaying a lock.** On install, if `out.mamba_locks` contains an entry for
-the *current* platform's subdir, that entry is converted back into the
-`@EXPLICIT` file form mamba consumes and the environment is created from it
-verbatim: no solving, per-package hash verification, byte-identical tree.
-Because micromamba can only ever solve for the machine it runs on, entries
-are **per platform**: each platform you care about needs one locking-curation
-run there once (a spec curated on a Mac carries an `osx-arm64` entry until
-someone also locks on linux, and so on). If no entry matches the current
-platform, the wrangler warns loudly and falls back to today's loose re-solve.
-A `--dev` run always ignores recorded locks (you are editing the inputs on
-purpose).
+**Replaying a lock.** In production reinstall/build, `out.mamba_locks` must
+contain a valid entry for the *current* platform's subdir. That entry is
+converted back into the `@EXPLICIT` file form mamba consumes and the environment
+is created from it verbatim: no solving, per-package hash verification, and no
+loose fallback. The wrangler also checks lock structure, duplicate platforms and
+packages, and coverage of every conda dependency in `out.mamba_spec`. An existing
+environment is skipped only after its locked packages are verified; a mismatch
+fails and asks for `--env-delete` before reinstalling. Because micromamba can
+only ever solve for the machine it runs on, entries are **per platform**: each
+platform you care about needs one locking-curation run there once (a spec curated
+on a Mac carries an `osx-arm64` entry until someone also locks on linux, and so
+on). A missing required platform entry fails the production run. A `--dev` run
+always ignores recorded locks (you are editing the inputs on purpose), and
+non-production curation may still use the documented loose fallback.
 
 **Unlocked is not merely "not locked".** When curation runs *without*
 `--env-lock` and the spec carries a lock for the architecture being curated,
@@ -242,11 +246,11 @@ unlocked curation on one machine. When the spec has no lock for this platform
 (or no locks at all), unlocked curation is a true no-op — no capture, no
 pointless save, byte-for-byte stable content.
 
-**Base environments are not lockable.** Specs whose kernel maps to the base
-environment (e.g. `kernel_name: python3`) install into a pre-existing,
-platform-owned environment; there is no wrangler-created tree to freeze, so
-`--env-lock` warns and skips, and those specs keep the loose merge behavior.
-The pip layer is fully pinned either way.
+**Base and mission environments are independent.** A spec whose kernel maps to
+the base environment (e.g. `kernel_name: python3`) can be locked with
+`--env-lock`; its base lock is saved separately from any mission lock. Mission
+specs must not copy or redefine the base environment or its lock. Both layers
+remain independently upgradeable, and the pip layer is fully pinned either way.
 
 **Patch workflow.** A vulnerable mamba-layer package is patched the same way
 pip pins are patched today: edit the loose input (`extra_mamba_packages` or

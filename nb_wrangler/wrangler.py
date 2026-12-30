@@ -32,7 +32,7 @@ def lock_for_platform(locks: list, subdir: str) -> dict | None:
     if not subdir:
         return None
     for entry in locks or []:
-        if entry.get("platform") == subdir:
+        if isinstance(entry, dict) and entry.get("platform") == subdir:
             return entry
     return None
 
@@ -46,7 +46,7 @@ def lock_entry_replaced(locks: list, entry: dict) -> list:
     """
     result = copy.deepcopy(locks or [])
     for i, existing in enumerate(result):
-        if existing.get("platform") == entry["platform"]:
+        if isinstance(existing, dict) and existing.get("platform") == entry["platform"]:
             result[i] = entry
             return result
     result.append(entry)
@@ -55,12 +55,51 @@ def lock_entry_replaced(locks: list, entry: dict) -> list:
 
 def lock_entry_retired(locks: list, subdir: str) -> list:
     """Return a copy of *locks* with *subdir*'s entry removed."""
-    return [e for e in copy.deepcopy(locks or []) if e.get("platform") != subdir]
+    return [
+        entry
+        for entry in copy.deepcopy(locks or [])
+        if not isinstance(entry, dict) or entry.get("platform") != subdir
+    ]
 
 
 def locked_platforms(locks: list) -> list:
     """Sorted list of platforms a locks list covers (for logging)."""
-    return sorted(e.get("platform", "unknown") for e in locks or [])
+    return sorted(
+        str(entry.get("platform", "unknown"))
+        for entry in locks or []
+        if isinstance(entry, dict)
+    )
+
+
+def valid_lock_entry(entry: object) -> bool:
+    """Return whether one recorded lock has the complete explicit-lock shape."""
+    if not isinstance(entry, dict) or set(entry) != {
+        "platform",
+        "locked",
+        "packages",
+    }:
+        return False
+    packages = entry.get("packages")
+    return (
+        isinstance(entry.get("platform"), str)
+        and bool(entry["platform"])
+        and isinstance(entry.get("locked"), str)
+        and bool(entry["locked"])
+        and isinstance(packages, list)
+        and bool(packages)
+        and all(isinstance(package, str) and package for package in packages)
+        and len(packages) == len(set(packages))
+    )
+
+
+def valid_lock_list(locks: object) -> bool:
+    """Return whether locks are non-empty, well-formed, and platform-unique."""
+    return (
+        isinstance(locks, list)
+        and bool(locks)
+        and all(valid_lock_entry(entry) for entry in locks)
+        and len({entry["platform"] for entry in locks}) == len(locks)
+    )
 
 
 def _parse_ls_remote_tags(result: object) -> list[str]:
@@ -232,6 +271,12 @@ class NotebookWrangler(
             self.spec_manager._validate_chain_provenance(
                 self.repo_manager, self.registry_manager
             )
+        ):
+            return False
+
+        if (
+            self._production_lock_required()
+            and self._validated_production_lock() is None
         ):
             return False
 
@@ -436,10 +481,9 @@ class NotebookWrangler(
 
     def _run_reinstall_spec_workflow(self) -> bool:
         """Execute steps for environment recreation from spec workflow."""
-        required_outputs = (
-            "mamba_spec",
-            "pip_compiler_output",
-        )
+        required_outputs = ["mamba_spec", "pip_compiler_output"]
+        if self._production_lock_required():
+            required_outputs.append("mamba_locks")
         assert self.spec_manager is not None  # guaranteed by __init__
         if not self.spec_manager.outputs_exist(*required_outputs):
             return self.logger.error(
@@ -916,30 +960,115 @@ class NotebookWrangler(
             pip_compiler_output=compiled_pip_packages_str,
         )
 
+    def _production_lock_required(self) -> bool:
+        """Whether this run must replay a lock for the active platform."""
+        if self.config.dev or "curation" in self.config.workflows:
+            return False
+        return (
+            "reinstall" in self.config.workflows
+            or self.config.submit_for_build
+            or self.config.spi_image_build
+            or (self.config.prod and self.config.env_init)
+        )
+
+    def _production_lock_for_platform(self, locks, subdir: str) -> dict | None:
+        """Select a structurally valid lock for one required platform."""
+        if not valid_lock_list(locks):
+            self.logger.error(
+                "Production reinstall/build requires well-formed, unique, non-empty mamba locks."
+            )
+            return None
+        lock_entry = lock_for_platform(locks, subdir)
+        if lock_entry is None:
+            self.logger.error(
+                f"No mamba lock recorded for required platform '{subdir}'; "
+                f"recorded platforms: {locked_platforms(locks)}."
+            )
+        return lock_entry
+
+    def _production_lock_coverage(self, locks: list, mamba_spec: str) -> bool:
+        """Check every lock against the compiled conda dependency list."""
+        try:
+            return all(
+                self.env_manager.lock_covers_spec(entry, mamba_spec) for entry in locks
+            )
+        except Exception as error:
+            self.logger.error(
+                f"Could not validate mamba lock package coverage: {error}"
+            )
+            return False
+
+    def _validated_production_lock(self) -> dict | None:
+        """Return the active platform's valid lock, or fail closed."""
+        subdir = utils.platform_subdir()
+        if not subdir:
+            self.logger.error("Cannot verify production locks on an unknown platform.")
+            return None
+        locks = self.spec_manager.get_output_data("mamba_locks")
+        lock_entry = self._production_lock_for_platform(locks, subdir)
+        if lock_entry is None:
+            return None
+        mamba_spec = self.spec_manager.get_output_data("mamba_spec", "")
+        if not self._production_lock_coverage(locks, mamba_spec):
+            self.logger.error(
+                "A recorded mamba lock does not cover every conda package in out.mamba_spec."
+            )
+            return None
+        return lock_entry
+
+    def _existing_environment_status(self, production_lock: dict | None) -> bool | None:
+        """Return existing-environment status, or None when creation is needed."""
+        if not self.env_manager.environment_exists(self.resolved_environment_name):
+            return None
+        if (
+            production_lock is not None
+            and not self.env_manager.environment_matches_lock(
+                self.resolved_environment_name, production_lock
+            )
+        ):
+            return self.logger.error(
+                f"Existing environment {self.resolved_environment_name} does not match "
+                "the recorded lock. Use --env-delete before reinstalling."
+            )
+        return self.logger.info(
+            f"Environment {self.resolved_environment_name} already exists, skipping re-install. Use --env-delete to remove."
+        )
+
+    def _create_loose_environment(
+        self, env_name: str, compiled_spec: str, locks: list, subdir: str
+    ) -> bool:
+        """Create through the transitional solver-driven path."""
+        if locks:
+            self.logger.warning(
+                f"Spec is mamba-locked for {locked_platforms(locks)} but not for this platform "
+                f"('{subdir or 'unknown'}'). Falling back to a loose, re-solved "
+                "environment; results may drift."
+            )
+        temp_mamba_spec_file = self.config.output_dir / f"{env_name}-mamba.yml"
+        temp_mamba_spec_file.write_text(compiled_spec)
+        return self.env_manager.create_environment(env_name, temp_mamba_spec_file)
+
     def _initialize_environment(self) -> bool:
-        """Unconditionally initialize the target environment.
+        """Initialize from a valid lock, or use the legacy loose path."""
+        production_lock = None
+        if self._production_lock_required():
+            production_lock = self._validated_production_lock()
+            if production_lock is None:
+                return False
 
-        When the spec carries an ``out.mamba_locks`` entry for the current
-        platform's subdir (production mode only), the environment is replayed
-        exactly from that ``@EXPLICIT`` lock with no re-solving.  Otherwise the
-        loose, solver-driven path is used, with a loud warning when the spec is
-        locked for *other* platforms but not this one.
-        """
         compiled_mamba_spec_str = self.spec_manager.get_output_data("mamba_spec", {})
-
         if not self.resolved_environment_name or not compiled_mamba_spec_str:
             return self.logger.error(
                 "No compiled environment name or mamba spec found. Run --packages-compile first."
             )
 
-        if self.env_manager.environment_exists(self.resolved_environment_name):
-            return self.logger.info(
-                f"Environment {self.resolved_environment_name} already exists, skipping re-install. Use --env-delete to remove."
-            )
+        existing_status = self._existing_environment_status(production_lock)
+        if existing_status is not None:
+            return existing_status
 
         subdir = utils.platform_subdir()
         locks = self.spec_manager.get_output_data("mamba_locks") or []
-        lock_entry = lock_for_platform(locks, subdir)
+        lock_entry = production_lock or lock_for_platform(locks, subdir)
         if lock_entry and self.config.dev:
             self.logger.info(
                 f"--dev mode ignores recorded mamba locks; re-solving {self.resolved_environment_name} loosely."
@@ -953,19 +1082,11 @@ class NotebookWrangler(
                 self.resolved_environment_name, lock_entry
             )
         else:
-            if locks:
-                self.logger.warning(
-                    f"Spec is mamba-locked for {locked_platforms(locks)} but not for this platform "
-                    f"('{subdir or 'unknown'}'). Falling back to a loose, re-solved "
-                    "environment; results may drift."
-                )
-            temp_mamba_spec_file = (
-                self.config.output_dir / f"{self.resolved_environment_name}-mamba.yml"
-            )
-            with open(temp_mamba_spec_file, "w") as f:
-                f.write(compiled_mamba_spec_str)
-            created = self.env_manager.create_environment(
-                self.resolved_environment_name, temp_mamba_spec_file
+            created = self._create_loose_environment(
+                self.resolved_environment_name,
+                compiled_mamba_spec_str,
+                locks,
+                subdir,
             )
         if not created:
             return False
@@ -980,8 +1101,7 @@ class NotebookWrangler(
         (after env creation and *before* pip packages install, so it reflects
         the pure conda state) as a new ``out.mamba_locks`` entry tagged with
         the current platform's subdir; re-locking replaces that platform's
-        existing element. Base (pre-existing, platform-owned) environments
-        are explicitly not lockable and skip with a warning.
+        existing element. Base and mission environments are locked independently.
 
         Without ``--env-lock``: retire (see ``_retire_mamba_lock``) whatever
         lock this platform has, so a loose curation cannot leave a stale lock
@@ -990,11 +1110,6 @@ class NotebookWrangler(
         if not self.config.env_lock:
             return self._retire_mamba_lock()
         env_name = self.resolved_environment_name
-        if is_base_env_name(env_name):
-            return self.logger.warning(
-                f"Base environment '{env_name}' is not lockable; skipping --env-lock "
-                "capture. Its conda layer stays loose by design."
-            )
         subdir = utils.platform_subdir()
         if not subdir:
             return self.logger.error(

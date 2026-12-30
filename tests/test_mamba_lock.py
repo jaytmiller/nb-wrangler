@@ -1,17 +1,11 @@
 """Tests for mamba-layer locking (--env-lock, out.mamba_locks).
 
-Locking records the fully-resolved package URLs of a wrangler-created
-environment as a *list* of lock entries: one entry per platform, each entry
-carrying its fully-resolved package URLs one-per-element in ``packages``.
-On reinstall the entry for the matching platform is converted back into
-@EXPLICIT form and replayed verbatim.  Base environments are explicitly not
-lockable, --dev ignores recorded locks, and a spec locked for other
-platforms warns loudly when this platform must fall back loose.
-
-The default (no --env-lock) behavior is *not* merely "do not lock": an
-unlocked curation must also retire any lock entry for the architecture it
-just resolved loosely, or a later reinstall would silently prefer that stale
-lock over the loose spec.  Entries for other platforms are kept.
+Locking records fully-resolved package URLs as a list of per-platform entries.
+Production reinstall/build replays the active platform's entry verbatim and
+fails closed when the lock is missing, malformed, or does not cover the
+compiled mamba spec. Development and unlocked curation retain loose solves;
+unlocked curation retires only the architecture it just resolved loosely.
+Base and mission environments are locked independently.
 """
 
 import copy
@@ -100,6 +94,36 @@ class TestParseRenderExplicit:
         assert EnvironmentManager.parse_explicit_lock("") == []
 
 
+class TestProductionLockValidation:
+    def test_rejects_malformed_and_duplicate_locks(self):
+        from nb_wrangler.wrangler import valid_lock_list
+
+        missing_timestamp = copy.deepcopy(SAMPLE_LOCK)
+        del missing_timestamp["locked"]
+        duplicate_packages = copy.deepcopy(SAMPLE_LOCK)
+        duplicate_packages["packages"].append(duplicate_packages["packages"][0])
+        invalid = [
+            None,
+            [],
+            {},
+            [missing_timestamp],
+            [duplicate_packages],
+            [SAMPLE_LOCK, copy.deepcopy(SAMPLE_LOCK)],
+            [{"platform": "linux-64", "packages": ["not-a-lock"]}],
+        ]
+        for locks in invalid:
+            assert valid_lock_list(locks) is False
+
+    def test_lock_must_cover_compiled_conda_dependencies(self):
+        spec = "dependencies:\n  - python=3.13\n  - numpy=1.26\n"
+        assert EnvironmentManager.lock_covers_spec(SAMPLE_LOCK, spec) is False
+        covered = copy.deepcopy(SAMPLE_LOCK)
+        covered["packages"].append(
+            "https://conda.anaconda.org/conda-forge/linux-64/numpy-1.26.4-h1_0.conda#abc"
+        )
+        assert EnvironmentManager.lock_covers_spec(covered, spec) is True
+
+
 class TestEnvironmentLockMethods:
     """EnvironmentManager lock capture and replay against a faked mamba."""
 
@@ -160,6 +184,18 @@ class TestEnvironmentLockMethods:
         # One package per list element must round trip back to @EXPLICIT form.
         assert lock_file.read_text() == SAMPLE_LOCK_TEXT
 
+    def test_existing_environment_verifies_locked_packages(self, tmp_path, monkeypatch):
+        em = self._manager(tmp_path, monkeypatch)
+        em.wrangler_run = MagicMock(
+            return_value=CompletedProcess([], 0, stdout=SAMPLE_LOCK_TEXT, stderr="")
+        )
+        assert em.environment_matches_lock("testenv", SAMPLE_LOCK) is True
+
+        em.wrangler_run.return_value = CompletedProcess(
+            [], 0, stdout=SAMPLE_PACKAGES[0] + "\n", stderr=""
+        )
+        assert em.environment_matches_lock("testenv", SAMPLE_LOCK) is False
+
 
 def _fake_wrangler(tmp_path, **config_overrides):
     """A NotebookWrangler shell wired only for _initialize/_lock testing."""
@@ -181,9 +217,12 @@ def _fake_wrangler(tmp_path, **config_overrides):
     # `return self.logger.warning(...)` style guards behave identically.
     nw.logger.warning.return_value = True
     nw.logger.info.return_value = True
+    nw.logger.error.return_value = False
     (tmp_path / "output").mkdir(parents=True, exist_ok=True)
     nw.env_manager = MagicMock()
     nw.env_manager.environment_exists.return_value = False
+    nw.env_manager.environment_matches_lock.return_value = True
+    nw.env_manager.lock_covers_spec.side_effect = EnvironmentManager.lock_covers_spec
     nw.spec_manager = MagicMock()
     nw.compiled_kernel_name = "testenv"
     nw._register_environment = MagicMock(return_value=True)
@@ -211,9 +250,22 @@ class TestLockedEnvironmentInitialization:
         )
         nw.env_manager.create_environment.assert_not_called()
 
-    def test_lock_for_other_platform_warns_and_falls_back_loose(
-        self, tmp_path, monkeypatch
-    ):
+    def test_lock_for_other_platform_fails_in_production(self, tmp_path, monkeypatch):
+        nw = _fake_wrangler(tmp_path, prod=True, env_init=True)
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("osx-arm64")
+        )
+        nw.spec_manager.get_output_data.side_effect = lambda key, default=None: {
+            "mamba_spec": "dependencies:\n  - python=3.13\n",
+            "mamba_locks": [SAMPLE_LOCK],
+        }.get(key, default)
+
+        assert nw._initialize_environment() is False
+        nw.env_manager.create_environment_from_lock.assert_not_called()
+        nw.env_manager.create_environment.assert_not_called()
+        assert nw.logger.error.called
+
+    def test_nonproduction_other_platform_falls_back_loose(self, tmp_path, monkeypatch):
         nw = _fake_wrangler(tmp_path)
         monkeypatch.setattr(
             "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("osx-arm64")
@@ -233,6 +285,55 @@ class TestLockedEnvironmentInitialization:
         )
         assert written_file.read_text() == "loose spec text"
         assert nw.logger.warning.called
+
+    def test_missing_lock_fails_in_production(self, tmp_path, monkeypatch):
+        nw = _fake_wrangler(tmp_path, prod=True, env_init=True)
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("linux-64")
+        )
+        nw.spec_manager.get_output_data.side_effect = lambda key, default=None: {
+            "mamba_spec": "dependencies:\n  - python=3.13\n",
+            "mamba_locks": [],
+        }.get(key, default)
+
+        assert nw._initialize_environment() is False
+        nw.env_manager.create_environment.assert_not_called()
+        nw.env_manager.create_environment_from_lock.assert_not_called()
+
+    def test_production_replays_valid_lock(self, tmp_path, monkeypatch):
+        nw = _fake_wrangler(tmp_path, prod=True, env_init=True)
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("linux-64")
+        )
+        nw.spec_manager.get_output_data.side_effect = lambda key, default=None: {
+            "mamba_spec": "dependencies:\n  - python=3.13\n",
+            "mamba_locks": [SAMPLE_LOCK],
+        }.get(key, default)
+        nw.env_manager.create_environment_from_lock.return_value = True
+
+        assert nw._initialize_environment() is True
+        nw.env_manager.create_environment_from_lock.assert_called_once_with(
+            "testenv", SAMPLE_LOCK
+        )
+        nw.env_manager.create_environment.assert_not_called()
+
+    def test_existing_environment_must_match_production_lock(
+        self, tmp_path, monkeypatch
+    ):
+        nw = _fake_wrangler(tmp_path, prod=True, env_init=True)
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("linux-64")
+        )
+        nw.spec_manager.get_output_data.side_effect = lambda key, default=None: {
+            "mamba_spec": "dependencies:\n  - python=3.13\n",
+            "mamba_locks": [SAMPLE_LOCK],
+        }.get(key, default)
+        nw.env_manager.environment_exists.return_value = True
+        nw.env_manager.environment_matches_lock.return_value = False
+
+        assert nw._initialize_environment() is False
+        nw.env_manager.create_environment_from_lock.assert_not_called()
+        assert nw.logger.error.called
 
     def test_dev_mode_ignores_recorded_locks(self, tmp_path, monkeypatch):
         nw = _fake_wrangler(tmp_path, dev=True)
@@ -294,14 +395,36 @@ class TestManageMambaLockStep:
         _args, kwargs = nw.spec_manager.revise_and_save.call_args
         assert kwargs["mamba_locks"] == [OTHER_LOCK, SAMPLE_LOCK]
 
-    def test_base_environment_is_not_lockable(self, tmp_path):
+    def test_base_environment_is_lockable(self, tmp_path, monkeypatch):
         nw = _fake_wrangler(tmp_path, env_lock=True)
         nw.compiled_kernel_name = "python3"  # maps to base
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("linux-64")
+        )
+        nw.env_manager.capture_mamba_lock.return_value = copy.deepcopy(SAMPLE_LOCK)
+        nw.spec_manager.revise_and_save.return_value = True
 
         assert nw._manage_mamba_lock() is True
-        nw.env_manager.capture_mamba_lock.assert_not_called()
-        nw.spec_manager.revise_and_save.assert_not_called()
-        assert nw.logger.warning.called
+        nw.env_manager.capture_mamba_lock.assert_called_once_with("base", "linux-64")
+        assert nw.spec_manager.revise_and_save.called
+
+
+class TestProductionLockPreflight:
+    def test_failed_lock_validation_prevents_environment_setup(self):
+        from nb_wrangler.wrangler import NotebookWrangler
+
+        nw = NotebookWrangler.__new__(NotebookWrangler)
+        nw.config = WranglerConfig(workflows=["reinstall"], prod=True)
+        nw.spec_manager = MagicMock()
+        nw.spec_manager._production_preflight_required.return_value = False
+        nw._apply_dev_mode_defaults = MagicMock()
+        nw._production_lock_required = MagicMock(return_value=True)
+        nw._validated_production_lock = MagicMock(return_value=None)
+        nw._setup_environment = MagicMock()
+        nw.logger = MagicMock()
+
+        assert nw._main_uncaught_core() is False
+        nw._setup_environment.assert_not_called()
 
 
 class TestUnlockedCurationRetiresLock:

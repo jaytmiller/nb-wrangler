@@ -310,6 +310,47 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         """
         return "@EXPLICIT\n" + "\n".join(packages) + "\n"
 
+    @staticmethod
+    def mamba_spec_package_names(spec_text: str) -> set[str]:
+        """Extract conda dependency names from a compiled mamba spec."""
+        document = utils.get_yaml().load(spec_text) if spec_text else {}
+        if not isinstance(document, dict):
+            raise ValueError("Compiled mamba spec must be a mapping")
+        dependencies = document.get("dependencies") or []
+        if not isinstance(dependencies, list):
+            raise ValueError("Compiled mamba spec dependencies must be a list")
+        names = set()
+        for dependency in dependencies:
+            if not isinstance(dependency, str):
+                continue  # pip sub-dependencies are installed in the pip layer.
+            name = re.split(
+                r"(?:==|>=|<=|!=|~=|=|>|<|\s)", dependency.strip(), maxsplit=1
+            )[0]
+            if name:
+                names.add(name)
+        return names
+
+    @staticmethod
+    def explicit_lock_package_names(packages: list[str]) -> set[str]:
+        """Extract package names from fully-resolved conda lock URLs."""
+        names = set()
+        for package in packages:
+            filename = package.split("#", 1)[0].rsplit("/", 1)[-1]
+            match = re.match(r"^(.+)-([^-]+)-([^-]+)\.(?:conda|tar\.bz2)$", filename)
+            if match:
+                names.add(match.group(1))
+        return names
+
+    @classmethod
+    def lock_covers_spec(cls, lock: dict, spec_text: str) -> bool:
+        """Whether a lock contains every conda package named by the spec."""
+        packages = lock.get("packages") or []
+        if not isinstance(packages, list):
+            return False
+        required = cls.mamba_spec_package_names(spec_text)
+        actual = cls.explicit_lock_package_names(packages)
+        return required.issubset(actual)
+
     def capture_mamba_lock(self, env_name: str, subdir: str) -> dict:
         """Serialize the environment's current state as a structured lock entry.
 
@@ -331,9 +372,9 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
             self.logger.error(f"Failed to capture mamba lock for {env_name}: {stderr}")
             return {}
         packages = self.parse_explicit_lock(result.stdout or "")
-        if not packages:
+        if not packages or len(packages) != len(set(packages)):
             self.logger.error(
-                f"Mamba lock capture for {env_name} named no packages; refusing an empty lock."
+                f"Mamba lock capture for {env_name} was empty or contained duplicates."
             )
             return {}
         return {
@@ -341,6 +382,27 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
             "locked": datetime.datetime.now().isoformat(),
             "packages": packages,
         }
+
+    def environment_matches_lock(self, env_name: str, lock: dict) -> bool:
+        """Check that an existing environment contains every locked package."""
+        command = shlex.split(self.mamba_command) + [
+            "list",
+            "-n",
+            env_name,
+            "--explicit",
+        ]
+        result = self.wrangler_run(command, check=False)
+        if not isinstance(result, CompletedProcess) or result.returncode != 0:
+            self.logger.error(f"Failed to inspect existing environment {env_name}.")
+            return False
+        actual = set(self.parse_explicit_lock(result.stdout or ""))
+        missing = set(lock.get("packages") or []) - actual
+        if missing:
+            self.logger.error(
+                f"Existing environment {env_name} is missing {len(missing)} locked packages."
+            )
+            return False
+        return True
 
     def create_environment_from_lock(self, env_name: str, lock: dict) -> bool:
         """Create an environment by replaying a recorded lock entry verbatim.
@@ -351,10 +413,18 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         whole point of locking.
         """
         subdir = lock.get("platform") or utils.platform_subdir()
+        packages = lock.get("packages") or []
+        if (
+            not packages
+            or not all(isinstance(package, str) for package in packages)
+            or len(packages) != len(set(packages))
+        ):
+            self.logger.error(f"Refusing to create {env_name} from an invalid lock.")
+            return False
         self.logger.info(f"Creating environment from mamba lock: {env_name} ({subdir})")
         path = self.lock_file_path(env_name, subdir)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.render_explicit_lock(lock.get("packages") or []))
+        path.write_text(self.render_explicit_lock(packages))
         command = shlex.split(self.mamba_command) + [
             "create",
             "--yes",

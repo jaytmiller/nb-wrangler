@@ -155,8 +155,8 @@ _CONDA_PLATFORM_SUBDIRS = {
 def platform_subdir(system_name: str | None = None, machine: str | None = None) -> str:
     """Return the conda subdir (lock unit) for this host, or "" if unknown.
 
-    Purely informative: an unknown platform never blocks a run, it simply means
-    no lock on disk can match, so locked installation is unavailable here.
+    Callers decide whether an unknown platform is permissible: development and
+    unlocked curation may continue loosely, while production locking fails closed.
 
     Both arguments are injectable to keep this testable and to let callers pin
     the platform explicitly; defaults are the running host's values.

@@ -187,7 +187,9 @@ The main reinstallation workflows are:
 
 `--reinstall` and `--data-reinstall` require the spec's `out` section to already
 hold the compiled outputs (they read the locked, precompiled spec rather than
-re-curating it), and they never mutate the source spec: an unchanged save is a
+re-curating it). Production software reinstall also requires the active
+platform's `out.mamba_locks` entry and never falls back to a loose mamba solve.
+These workflows never mutate the source spec: an unchanged save is a
 byte-for-byte no-op that preserves the existing hash and date.
 
 Example:
@@ -285,7 +287,7 @@ Workflows are commands that execute an ordered sequence of steps to accomplish s
 - `--env-activate`: Print a shell snippet (for `eval`/`source`) that activates the spec's environment by absolute path, including any data exports.
 - `--env-deactivate`: Print a shell snippet (for `eval`/`source`) that deactivates the current mamba environment.
 - `--env-compact`: Compact the wrangler installation by deleting package caches.
-- `--env-lock`: Lock the mamba layer — capture the created environment's resolved package URLs into the spec as an `out.mamba_locks` entry (one package per list element) tagged with this platform, convert it back to `@EXPLICIT` form and replay it verbatim (no re-solve) on reinstall for a matching platform. When not set, curation captures nothing and retires this platform's recorded entry (other platforms keep theirs). Base environments are not lockable.
+- `--env-lock`: Lock the mamba layer — capture the created environment's resolved package URLs into the spec as an `out.mamba_locks` entry (one package per list element) tagged with this platform, convert it back to `@EXPLICIT` form and replay it verbatim (no re-solve) on production reinstall/build for the matching platform. When not set, curation captures nothing and retires this platform's recorded entry (other platforms keep theirs). Base and mission environments are locked independently; production missing or invalid locks fail closed.
 - `--env-archive-format`: Override format for environment pack/unpack.
 - `--env-print-name`: Print the environment name for the spec.
 - `--env-kernel-cleanup`: Scans the user's kernel registry for 'dead' kernels (kernels pointing to non-existent environments) and removes them.
