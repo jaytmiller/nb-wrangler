@@ -585,6 +585,11 @@ base:
   pointer hash (and any stored hash) and root inputs, checks
   mission/base environment and lock separation, and verifies the authoritative
   base image digest. A missing or mismatched input aborts the run.
+- **Mission compilation is isolated.** A `base` spec solves only its own
+  environment definition, mission `extra_*` packages, selected notebook
+  requirements, and `TARGET_PACKAGES`. It does not consume common/SPI inputs or
+  referenced-base specs, outputs, or locks. Root-base and standalone transitional
+  behavior remains unchanged.
 - **Build execution is still pending.** Chain-aware injection, curation,
   base/mission image builds, and FROM-digest wiring remain follow-on work; the
   preflight does not imply that those workflows are implemented end to end.

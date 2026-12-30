@@ -216,16 +216,22 @@ class RequirementsCompiler(WranglerConfigurable, WranglerLoggable, WranglerEnvab
             if not kernel_name:
                 raise ValueError("Could not determine kernel name from Mamba spec.")
 
-            # Get SPI requirements now that we have a definitive kernel_name
-            spi_mamba_files = injector.find_spi_mamba_files()
+            # A base-derived mission owns only its own package inputs. The base
+            # image supplies the base environment; referenced specs/outputs are
+            # not package-solve inputs.
+            mission_mode = self.spec_manager.base is not None
+            spi_mamba_files = [] if mission_mode else injector.find_spi_mamba_files()
 
             all_mamba_pkg_map = dict(
                 base_mamba_deps=base_mamba_spec.get("dependencies", []),
-                common_mamba_packages=list(self.spec_manager.common_mamba_packages),
                 extra_mamba_packages=list(self.spec_manager.extra_mamba_packages),
                 spi_mamba_packages=self.read_package_versions(spi_mamba_files),
                 wrangler_target_packages=TARGET_PACKAGES,
             )
+            if not mission_mode:
+                all_mamba_pkg_map["common_mamba_packages"] = list(
+                    self.spec_manager.common_mamba_packages
+                )
 
             mamba_dep_list = [
                 pkg for sublist in sorted(all_mamba_pkg_map.values()) for pkg in sublist
@@ -322,7 +328,8 @@ class RequirementsCompiler(WranglerConfigurable, WranglerLoggable, WranglerEnvab
                     "Using requirements constraints to resolve dependencies:",
                     notebook_req_files,
                 )
-            if self.config.packages_omit_spi:
+            mission_mode = self.spec_manager.base is not None
+            if mission_mode or self.config.packages_omit_spi:
                 spi_pip_files = []
             else:
                 spi_pip_files = [
@@ -332,18 +339,18 @@ class RequirementsCompiler(WranglerConfigurable, WranglerLoggable, WranglerEnvab
                 self.spec_manager.extra_pip_packages,
                 output_dir / "extra_pip_packages.txt",
             )
-            common_pip_packages_file = utils.writelines(
-                self.spec_manager.common_pip_packages,
-                output_dir / "common_pip_packages.txt",
-            )
-            all_pip_files = sorted(
-                list(
-                    set(notebook_req_files)
-                    | set(spi_pip_files)
-                    | set([extra_pip_packages_file])
-                    | set([common_pip_packages_file])
+            pip_file_set = {
+                *notebook_req_files,
+                *spi_pip_files,
+                extra_pip_packages_file,
+            }
+            if not mission_mode:
+                common_pip_packages_file = utils.writelines(
+                    self.spec_manager.common_pip_packages,
+                    output_dir / "common_pip_packages.txt",
                 )
-            )
+                pip_file_set.add(common_pip_packages_file)
+            all_pip_files = sorted(pip_file_set)
 
             non_mamba_pip_req_list: list[dict[str, list[str]]] = []
             for req_path in all_pip_files:

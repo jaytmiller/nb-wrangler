@@ -50,9 +50,10 @@ whose GitHub Actions build and publish the mission images
 (`ghcr.io/spacetelescope/nb-wrangler-images`).  `nbw` still supports injecting a
 spec into the classic [science-platform-images](https://github.com/spacetelescope/science-platform-images)
 (SPI) repository layout as a transitional path for older build processes. The
-`root_image` and `base` chain fields provide schema validation and a production
-provenance preflight; chain-aware curation, injection, and image builds remain
-pending.
+`root_image` and `base` chain fields provide schema validation, production
+provenance preflight, strict production lock replay, and mission compiler input
+separation. Chain-aware injection, image builds, and remaining environment
+identity hardening remain pending.
 
 Two other points are worthy of note:
 
