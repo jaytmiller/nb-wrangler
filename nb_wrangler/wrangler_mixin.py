@@ -64,11 +64,19 @@ class WranglerWorkflowMixin:
 
     @property
     def resolved_environment_name(self) -> str | None:
-        """Highest-priority available environment name (with python3→base mapping).
+        """Highest-priority available environment name.
 
-        This should be used for conda/micromamba environment operations where
-        the 'python3' kernel maps to the 'base' environment.
+        An explicit header ``environment_name`` takes priority. Otherwise use
+        the compiled/resolved kernel name with the python3→base mapping, or
+        delegate to the spec manager when no compiled kernel is available.
         """
+        if not self.spec_manager:
+            return None
+        if self.compiled_kernel_name is None:
+            return self.spec_manager.get_resolved_environment_name()
+        header_env = self.spec_manager.header.get("environment_name")
+        if header_env is not None:
+            return header_env
         return kernel_name_to_env_name(self.resolved_kname)
 
     def run_workflow(

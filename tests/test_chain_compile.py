@@ -35,7 +35,7 @@ class _ForbiddenReferencedBase:
         raise AssertionError(f"Referenced base was consulted: {name}")
 
 
-def _make_compiler(tmp_path, mission=False, root=False):
+def _make_compiler(tmp_path, mission=False, root=False, environment_name=None):
     output_dir = tmp_path / "output"
     output_dir.mkdir(parents=True, exist_ok=True)
     mamba_req = tmp_path / "spi.mamba"
@@ -45,11 +45,17 @@ def _make_compiler(tmp_path, mission=False, root=False):
     pip_req.write_text("spi-pip\n")
     notebook_req.write_text("notebook-pip\n")
 
+    resolved_environment_name = environment_name or (
+        "base" if root else ("mission" if mission else "standalone")
+    )
     spec = SimpleNamespace(
         base={"image": {"name": "base:1"}} if mission else None,
         root_image={"name": "debian:13"} if root else None,
         inline_mamba_spec=None,
         environment_spec=None,
+        environment_name=resolved_environment_name,
+        header={"environment_name": environment_name} if environment_name else {},
+        image_name="test-image",
         python_version="3.13",
         kernel_name="python3" if root else ("mission" if mission else "standalone"),
         common_mamba_packages=["common-mamba"],
@@ -153,3 +159,23 @@ def test_chain_compiled_environment_names_are_independent(tmp_path):
 
     assert mission._get_base_mamba_spec()["name"] == "mission"
     assert root._get_base_mamba_spec()["name"] == "base"
+
+
+def test_explicit_environment_name_does_not_rename_kernel(tmp_path):
+    compiler, injector, _, output_dir = _make_compiler(
+        tmp_path, mission=True, environment_name="mission-env"
+    )
+
+    kernel, final_spec, _ = compiler.consolidate_environment(injector, output_dir)
+
+    assert kernel == "mission"
+    assert final_spec["name"] == "mission-env"
+
+
+def test_root_compilation_keeps_python3_kernel_and_base_environment(tmp_path):
+    compiler, injector, _, output_dir = _make_compiler(tmp_path, root=True)
+
+    kernel, final_spec, _ = compiler.consolidate_environment(injector, output_dir)
+
+    assert kernel == "python3"
+    assert final_spec["name"] == "base"

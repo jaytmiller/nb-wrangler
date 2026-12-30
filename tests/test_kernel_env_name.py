@@ -77,6 +77,13 @@ class TestEnvironmentNameProperty:
         )
         assert sm.environment_name == "RomanNexus-2026.2"
 
+    def test_explicit_environment_name_trumps_kernel(self, tmp_path):
+        spec = _make_valid_spec_dict(kernel_name="python3")
+        spec["image_spec_header"]["environment_name"] = "mission-env"
+        sm = _make_spec_manager_from_spec(tmp_path, spec)
+        assert sm.environment_name == "mission-env"
+        assert sm.get_resolved_environment_name() == "mission-env"
+
 
 class TestGetResolvedNames:
     """Tests for SpecManager.get_resolved_kernel_name and get_resolved_environment_name."""
@@ -168,6 +175,20 @@ class TestNotebookWranglerEnvNameSeparation:
 
         assert wrangler.resolved_kname == "python3"
         assert wrangler.resolved_environment_name == "base"
+
+    def test_explicit_environment_name_trumps_compiled_kernel(self, tmp_path):
+        from nb_wrangler.wrangler import NotebookWrangler
+
+        spec = _make_valid_spec_dict(kernel_name="python3")
+        spec["image_spec_header"]["environment_name"] = "mission-env"
+        sm = _make_spec_manager_from_spec(tmp_path, spec)
+        wrangler = NotebookWrangler.__new__(NotebookWrangler)
+        wrangler.spec_manager = sm
+        wrangler.config = sm.config
+        wrangler.compiled_kernel_name = "compiled-kernel"
+
+        assert wrangler.resolved_kname == "compiled-kernel"
+        assert wrangler.resolved_environment_name == "mission-env"
 
     def test_env_name_deprecated_but_works(self, tmp_path):
         """env_name still works but emits a DeprecationWarning."""
@@ -381,6 +402,12 @@ class TestCompilerResolvedEnvironmentName:
         compiler = self._make_compiler(tmp_path, kernel_name="python3")
         base_mamba_spec = compiler._get_base_mamba_spec()
         assert base_mamba_spec["name"] == "base"
+
+    def test_explicit_environment_name_is_used_by_compiler(self, tmp_path):
+        compiler = self._make_compiler(tmp_path, kernel_name="python3")
+        compiler.spec_manager.header["environment_name"] = "mission-env"
+        assert compiler.resolved_environment_name == "mission-env"
+        assert compiler._get_base_mamba_spec()["name"] == "mission-env"
 
 
 def _make_spec_without_kernel_name():

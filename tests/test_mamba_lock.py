@@ -224,6 +224,8 @@ def _fake_wrangler(tmp_path, **config_overrides):
     nw.env_manager.environment_matches_lock.return_value = True
     nw.env_manager.lock_covers_spec.side_effect = EnvironmentManager.lock_covers_spec
     nw.spec_manager = MagicMock()
+    nw.spec_manager.header = {}
+    nw.spec_manager.image_name = "test-image"
     nw.compiled_kernel_name = "testenv"
     nw._register_environment = MagicMock(return_value=True)
     nw._copy_spec_to_env = MagicMock(return_value=True)
@@ -407,6 +409,22 @@ class TestManageMambaLockStep:
         assert nw._manage_mamba_lock() is True
         nw.env_manager.capture_mamba_lock.assert_called_once_with("base", "linux-64")
         assert nw.spec_manager.revise_and_save.called
+
+    def test_explicit_environment_name_is_used_for_lock_capture(
+        self, tmp_path, monkeypatch
+    ):
+        nw = _fake_wrangler(tmp_path, env_lock=True)
+        nw.spec_manager.header["environment_name"] = "mission-env"
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("linux-64")
+        )
+        nw.env_manager.capture_mamba_lock.return_value = copy.deepcopy(SAMPLE_LOCK)
+        nw.spec_manager.revise_and_save.return_value = True
+
+        assert nw._manage_mamba_lock() is True
+        nw.env_manager.capture_mamba_lock.assert_called_once_with(
+            "mission-env", "linux-64"
+        )
 
 
 class TestProductionLockPreflight:

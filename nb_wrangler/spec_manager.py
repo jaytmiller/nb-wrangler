@@ -299,10 +299,16 @@ class SpecManager(
     def get_resolved_environment_name(self) -> str | None:
         """Get the most reliable environment name available.
 
-        Applies the python3-to-base mapping convention on top of the resolved
-        kernel name.
+        An explicit header ``environment_name`` always wins. Otherwise use the
+        resolved kernel name with the python3-to-base mapping, falling back to
+        ``image_name`` when no kernel name is available.
         """
-        return kernel_name_to_env_name(self.get_resolved_kernel_name())
+        header_env = self.header.get("environment_name")
+        if header_env is not None:
+            return header_env
+        return (
+            kernel_name_to_env_name(self.get_resolved_kernel_name()) or self.image_name
+        )
 
     @property
     def display_name(self) -> str | None:  # readable name in lab menu

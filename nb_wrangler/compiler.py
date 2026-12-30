@@ -33,13 +33,13 @@ class RequirementsCompiler(WranglerConfigurable, WranglerLoggable, WranglerEnvab
 
     @property
     def resolved_environment_name(self) -> str | None:
-        """The conda environment name for this compiler's spec, with python3→base mapping.
+        """The conda environment name for this compiler's spec.
 
-        Uses the canonical ``kernel_name_to_env_name`` mapping so that
-        ``env_run`` calls and mamba-spec ``name`` fields use the correct
-        environment identifier rather than the raw kernel name.
+        Delegate to the spec manager so an explicit ``environment_name`` wins
+        over the kernel-derived name and the python3→base mapping remains
+        consistent across environment operations.
         """
-        return kernel_name_to_env_name(self.spec_manager.kernel_name)
+        return self.spec_manager.environment_name
 
     def compile_requirements(
         self,
@@ -212,9 +212,22 @@ class RequirementsCompiler(WranglerConfigurable, WranglerLoggable, WranglerEnvab
         """
         try:
             base_mamba_spec = self._get_base_mamba_spec()
-            kernel_name = base_mamba_spec.get("name")
+            try:
+                kernel_name = self.spec_manager.kernel_name
+            except AttributeError:
+                # An external environment spec has no kernel name until its
+                # first compilation; its mamba name is the initial fallback.
+                kernel_name = None
+            if not kernel_name:
+                kernel_name = base_mamba_spec.get("name")
             if not kernel_name:
                 raise ValueError("Could not determine kernel name from Mamba spec.")
+            environment_name = kernel_name_to_env_name(kernel_name)
+            header_env = self.spec_manager.header.get("environment_name")
+            if header_env is not None:
+                environment_name = header_env
+            if not environment_name:
+                environment_name = self.spec_manager.image_name
 
             # A base-derived mission owns only its own package inputs. The base
             # image supplies the base environment; referenced specs/outputs are
@@ -241,7 +254,7 @@ class RequirementsCompiler(WranglerConfigurable, WranglerLoggable, WranglerEnvab
             final_mamba_spec["dependencies"] = mamba_dep_list
             if "channels" not in final_mamba_spec:
                 final_mamba_spec["channels"] = ["conda-forge"]
-            final_mamba_spec["name"] = kernel_name
+            final_mamba_spec["name"] = environment_name
 
         except Exception as e:
             return self.logger.exception(
