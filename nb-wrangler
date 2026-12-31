@@ -14,11 +14,11 @@ setup_env() {
     export NBW_MAMBA_CMD=${NBW_MAMBA_CMD:-"${NBW_MM}/bin/micromamba"}
     export NBW_MAMBA="$(basename $NBW_MAMBA_CMD)"
     export NBW_PIP_CMD=${NBW_PIP_CMD:-"uv pip"}
-    export NBW_CACHE="${NBW_ROOT}/cache"
-    export UV_CACHE_DIR="${NBW_CACHE}/uv"
+    export NBW_CACHE=${NBW_CACHE:-"${NBW_ROOT}/cache"}
+    export UV_CACHE_DIR=${UV_CACHE_DIR:-"${NBW_CACHE}/uv"}
     export PIP_CACHE_DIR="${NBW_CACHE}/pip"
-    export NBW_URL="https://github.com/spacetelescope/nb-wrangler"
-    export NBW_REF="main"
+    export NBW_URL=${NBW_URL:-"https://github.com/spacetelescope/nb-wrangler"}
+    export NBW_REF=${NBW_REF:-"main"}
     export NBW_OVERRIDES_MODE=${NBW_OVERRIDES_MODE:-"--dev"}
     export PATH="${NBW_MM}/bin:${PATH}"
 
