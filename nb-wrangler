@@ -4,7 +4,7 @@
 set +x  # make sure -x (debug output) is off
 
 setup_env() {
-    export NBW_PYTHON_VERSION=${NBW_PYTHON_VERSION:-"3.11"}
+    export NBW_PYTHON_VERSION=${NBW_PYTHON_VERSION:-"3.13"}
     export NBW_ROOT=${NBW_ROOT:-"$HOME/.nbw-live"}
     export NBW_PANTRY=${NBW_PANTRY:-"$HOME/.nbw-pantry"}
     export NBW_BACKUPS=${NBW_BACKUPS:-"$HOME/.nbw-backups"}
