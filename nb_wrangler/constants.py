@@ -8,6 +8,9 @@ __version__ = "0.10.0"
 
 WRANGLER_SPEC_VERSION = 2.7
 
+# Default Python version when not spec'ed
+NBW_PYTHON_VERSION = os.environ.get("NBW_PYTHON_VERSION", "3.13")
+
 # Contribution classes a repository may declare under
 # `repositories.<name>.ignore` to suppress that class of contribution.
 # Absent or empty `ignore` collects every class (pre-2.4 behavior).
@@ -39,7 +42,6 @@ NBW_PIP_CMD = str(os.environ.get("NBW_PIP_CMD", NBW_PIP_DEFAULT))
 NBW_MAMBA_CMD = str(
     os.environ.get("NBW_MAMBA_CMD", os.environ.get("MAMBA_EXE", NBW_MAMBA_DEFAULT))
 )
-
 
 # Set to --dev or --prod or leave unset for automatic determination that
 # is not always appropriate, particularly for development.

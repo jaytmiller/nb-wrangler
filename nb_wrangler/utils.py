@@ -553,8 +553,8 @@ def resolve_env(
 def generate_spec_template(filename: str | Path) -> bool:
     """Generate a default nb-wrangler spec.yaml file with comments."""
 
-    from .constants import PYTHON_VERSION
-    
+    from .constants import NBW_PYTHON_VERSION
+
     template = f"""# nb-wrangler specification file
 # Generated on: {datetime.datetime.now().isoformat()}
 
@@ -563,8 +563,8 @@ image_spec_header:
   description: "A description of my environment"
   kernel_name: "my-kernel"
   deployment_name: "wrangler"
-  display_name: "My Environment (Python {PYTHON_VERSION})"
-  python_version: {PYTHON_VERSION}
+  display_name: "My Environment (Python {NBW_PYTHON_VERSION})"
+  python_version: {NBW_PYTHON_VERSION}
   valid_on: "{datetime.date.today().isoformat()}"
   expires_on: "{(datetime.date.today() + datetime.timedelta(days=365)).isoformat()}"
 
