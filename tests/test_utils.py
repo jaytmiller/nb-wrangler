@@ -35,6 +35,7 @@ from nb_wrangler.utils import (  # noqa: F401
     copy_shared_modules,
     resolve_vars,
     resolve_env,
+    generate_spec_template,
 )
 
 
@@ -456,3 +457,14 @@ class TestResolveEnv:
         extra = {"BASE": "/usr/local"}
         result = resolve_env(env, extra)
         assert result["PATH"] == "/usr/local/lib"
+
+
+class TestGenerateSpecTemplate:
+    def test_uses_configured_python_version(self, tmp_path):
+        target = tmp_path / "spec.yaml"
+        with patch("nb_wrangler.constants.NBW_PYTHON_VERSION", "3.12"):
+            assert generate_spec_template(target) is True
+
+        template = target.read_text()
+        assert 'display_name: "My Environment (Python 3.12)"' in template
+        assert "python_version: 3.12" in template

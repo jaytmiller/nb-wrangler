@@ -6,6 +6,8 @@ from pathlib import Path
 # Version
 __version__ = "0.10.0"
 
+NBW_PYTHON_VERSION = os.environ.get("NBW_PYTHON_VERSION", "3.13")
+
 WRANGLER_SPEC_VERSION = 2.7
 
 # Default Python version when not spec'ed

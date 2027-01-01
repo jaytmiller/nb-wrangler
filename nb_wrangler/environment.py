@@ -64,6 +64,40 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         super().__init__()
         self.mamba_command = str(self.config.mamba_command)
         self.pip_command = str(self.config.pip_command)
+        self._target_prefix: Path | None = None
+        self._target_root: Path | None = None
+        self._target_is_temporary = False
+
+    def set_target_prefix(
+        self,
+        prefix: str | Path | None,
+        *,
+        root: str | Path | None = None,
+        temporary: bool = False,
+    ) -> None:
+        """Set an internal runtime prefix without changing published names."""
+        if prefix is None:
+            self._target_prefix = None
+            self._target_root = None
+            self._target_is_temporary = False
+            return
+        self._target_prefix = Path(prefix)
+        self._target_root = Path(root) if root is not None else self._target_prefix
+        self._target_is_temporary = temporary
+
+    @property
+    def target_prefix(self) -> Path | None:
+        return self._target_prefix
+
+    @property
+    def target_is_temporary(self) -> bool:
+        return self._target_is_temporary
+
+    def _target_selector(self, env_name: str) -> list[str]:
+        """Return a prefix selector for an isolated runtime environment."""
+        if self._target_prefix is None:
+            return []
+        return ["-p", str(self.env_live_path(env_name))]
 
     @property
     def nbw_root_dir(self) -> Path:
@@ -92,6 +126,8 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         CRITICAL: This must rely on configured paths, not discovery,
         to ensure environments are isolated and predictable.
         """
+        if self._target_root is not None:
+            return self._target_root
         if "NBW_MM" in os.environ:
             return Path(os.environ["NBW_MM"])
         return NBW_MM
@@ -107,23 +143,31 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
 
     @property
     def nbw_temp_dir(self) -> Path:
+        if self._target_root is not None:
+            return self._target_root / "temp"
         return self.nbw_root_dir / "temp"
 
     @property
     def nbw_cache_dir(self) -> Path:
+        if self._target_root is not None:
+            return self._target_root / "cache"
         return Path(NBW_CACHE)
 
     def mm_envs_dir(self, env_name: str) -> Path:
+        if self._target_prefix is not None:
+            if is_base_env_name(env_name):
+                return self._target_prefix.parent
+            return self.nbw_mm_dir / "envs"
         if self.is_base_env_alias(env_name):
             return self.nbw_mm_dir
-        else:
-            return self.nbw_mm_dir / "envs"
+        return self.nbw_mm_dir / "envs"
 
     def env_live_path(self, env_name: str) -> Path:
-        if self.is_base_env_alias(env_name):
+        if self._target_prefix is not None and is_base_env_name(env_name):
+            return self._target_prefix
+        if self._target_prefix is None and self.is_base_env_alias(env_name):
             return self.mm_envs_dir(env_name)
-        else:
-            return self.mm_envs_dir(env_name) / env_name
+        return self.mm_envs_dir(env_name) / env_name
 
     # ------------------------------------------------------------------------------
 
@@ -216,7 +260,10 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         See EnvironmentManager.run for **keys optional settings.
         """
         command = self._condition_cmd(command)
-        if not self.is_base_env_alias(environment):
+        if self._target_prefix is not None:
+            self.logger.debug(f"Running command in isolated environment: {environment}")
+            mm_prefix = [self.mamba_command, "run"] + self._target_selector(environment)
+        elif not self.is_base_env_alias(environment):
             self.logger.debug(f"Running command in environment: {environment}")
             mm_prefix = [self.mamba_command, "run", "-n", environment]
         else:
@@ -267,7 +314,12 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
     ) -> bool:
         """Create a new environment."""
         self.logger.info(f"Creating environment: {env_name}")
-        mm_prefix = [self.mamba_command, "create", "--yes", "-n", env_name]
+        if self._target_prefix is not None:
+            mm_prefix = [self.mamba_command, "create", "--yes"] + self._target_selector(
+                env_name
+            )
+        else:
+            mm_prefix = [self.mamba_command, "create", "--yes", "-n", env_name]
         command = mm_prefix + [
             "-f",
             str(micromamba_specfile),
@@ -335,21 +387,49 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         """Extract package names from fully-resolved conda lock URLs."""
         names = set()
         for package in packages:
-            filename = package.split("#", 1)[0].rsplit("/", 1)[-1]
-            match = re.match(r"^(.+)-([^-]+)-([^-]+)\.(?:conda|tar\.bz2)$", filename)
-            if match:
-                names.add(match.group(1))
+            details = utils.explicit_lock_package_details(package)
+            if details is not None:
+                names.add(details["name"])
         return names
+
+    @staticmethod
+    def locked_python_versions(packages: list[str]) -> set[str]:
+        """Return Python versions pinned by a package lock."""
+        versions = set()
+        for package in packages:
+            details = utils.explicit_lock_package_details(package)
+            if details is not None and details["name"] == "python":
+                versions.add(details["version"])
+        return versions
 
     @classmethod
     def lock_covers_spec(cls, lock: dict, spec_text: str) -> bool:
         """Whether a lock contains every conda package named by the spec."""
         packages = lock.get("packages") or []
-        if not isinstance(packages, list):
+        platform = lock.get("platform")
+        if not isinstance(packages, list) or not packages:
+            return False
+        if not all(utils.valid_explicit_lock_package(p, platform) for p in packages):
             return False
         required = cls.mamba_spec_package_names(spec_text)
         actual = cls.explicit_lock_package_names(packages)
         return required.issubset(actual)
+
+    @classmethod
+    def lock_matches_python_version(cls, lock: dict, expected: object) -> bool:
+        """Whether a lock pins the requested Python major/minor/patch version."""
+        if expected is None or str(expected).strip() == "":
+            return True
+        requested = str(expected).strip().lstrip("=").removesuffix(".*")
+        if not re.fullmatch(r"\d+(?:\.\d+){0,2}", requested):
+            return False
+        packages = lock.get("packages") or []
+        versions = cls.locked_python_versions(packages)
+        if len(versions) != 1:
+            return False
+        actual = versions.pop().split(".")
+        requested_parts = requested.split(".")
+        return actual[: len(requested_parts)] == requested_parts
 
     def capture_mamba_lock(self, env_name: str, subdir: str) -> dict:
         """Serialize the environment's current state as a structured lock entry.
@@ -360,12 +440,9 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         replay exactly this tree with no re-resolution.  An empty dict means
         capture failed (including a lock that would name no packages).
         """
-        command = shlex.split(self.mamba_command) + [
-            "list",
-            "-n",
-            env_name,
-            "--explicit",
-        ]
+        command = shlex.split(self.mamba_command) + ["list"]
+        command += self._target_selector(env_name) or ["-n", env_name]
+        command += ["--explicit"]
         result = self.wrangler_run(command, check=False)
         if not isinstance(result, CompletedProcess) or result.returncode != 0:
             stderr = getattr(result, "stderr", None) or ""
@@ -377,6 +454,12 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
                 f"Mamba lock capture for {env_name} was empty or contained duplicates."
             )
             return {}
+        if not all(utils.valid_explicit_lock_package(p, subdir) for p in packages):
+            self.logger.error(
+                f"Mamba lock capture for {env_name} contained an invalid package URL "
+                f"or platform '{subdir}'."
+            )
+            return {}
         return {
             "platform": subdir,
             "locked": datetime.datetime.now().isoformat(),
@@ -385,12 +468,9 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
 
     def environment_matches_lock(self, env_name: str, lock: dict) -> bool:
         """Check that an existing environment contains every locked package."""
-        command = shlex.split(self.mamba_command) + [
-            "list",
-            "-n",
-            env_name,
-            "--explicit",
-        ]
+        command = shlex.split(self.mamba_command) + ["list"]
+        command += self._target_selector(env_name) or ["-n", env_name]
+        command += ["--explicit"]
         result = self.wrangler_run(command, check=False)
         if not isinstance(result, CompletedProcess) or result.returncode != 0:
             self.logger.error(f"Failed to inspect existing environment {env_name}.")
@@ -416,7 +496,10 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         packages = lock.get("packages") or []
         if (
             not packages
-            or not all(isinstance(package, str) for package in packages)
+            or not all(
+                utils.valid_explicit_lock_package(package, subdir)
+                for package in packages
+            )
             or len(packages) != len(set(packages))
         ):
             self.logger.error(f"Refusing to create {env_name} from an invalid lock.")
@@ -425,14 +508,9 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         path = self.lock_file_path(env_name, subdir)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(self.render_explicit_lock(packages))
-        command = shlex.split(self.mamba_command) + [
-            "create",
-            "--yes",
-            "-n",
-            env_name,
-            "-f",
-            str(path),
-        ]
+        command = shlex.split(self.mamba_command) + ["create", "--yes"]
+        command += self._target_selector(env_name) or ["-n", env_name]
+        command += ["-f", str(path)]
         result = self.wrangler_run(command, check=False, timeout=ENV_CREATE_TIMEOUT)
         return self.handle_result(
             result,
@@ -444,7 +522,8 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         """Delete an existing environment."""
         if self.environment_exists(env_name):
             self.logger.info(f"Deleting environment: {env_name}")
-            command = self.mamba_command + " env remove --yes -n " + env_name
+            command = shlex.split(self.mamba_command) + ["env", "remove", "--yes"]
+            command += self._target_selector(env_name) or ["-n", env_name]
             result = self.wrangler_run(command, check=False, timeout=ENV_CREATE_TIMEOUT)
             return self.handle_result(
                 result,
@@ -527,7 +606,11 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         )
 
     def register_environment(
-        self, env_name: str, display_name: str, env_vars: dict[str, str]
+        self,
+        env_name: str,
+        display_name: str,
+        env_vars: dict[str, str],
+        kernel_name: str | None = None,
     ) -> bool:
         """Register Jupyter environment for the environment.
 
@@ -538,8 +621,9 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         env_switches = ""
         for key, value in env_vars.items():
             env_switches += f"--env '{key}' '{value}' "
+        registered_name = kernel_name or env_name
         cmd = self._condition_cmd(
-            f"python -m ipykernel install --user --name '{env_name}' --display-name '{display_name}' {env_switches}"
+            f"python -m ipykernel install --user --name '{registered_name}' --display-name '{display_name}' {env_switches}"
         )
         result = self.env_run(env_name, cmd, check=False)
         return self.handle_result(
@@ -640,6 +724,9 @@ class EnvironmentManager(WranglerConfigurable, WranglerLoggable):
         Conda env names are case-sensitive, so the comparison is case-sensitive.
         """
         self.logger.debug(f"Checking existence of {env_name}.")
+        if self._target_prefix is not None:
+            expected_path = self.env_live_path(env_name)
+            return (expected_path / "conda-meta").is_dir()
         if self.is_base_env_alias(env_name):
             return True
         expected_path = self.env_live_path(env_name)

@@ -19,11 +19,12 @@ nb-wrangler mimics the approach taken by STSCI's notebook repositories in genera
 tends to minimize the mamba environment and emphasize usage of pip packages wherever possible.
 
 The target unified image has independent base and mission environments, each
-with its own specification and lock state. At present, chained `root_image` /
-`base` fields are schema and validation inputs only; curation and injection do
-not yet consume them. Existing standalone specs can still combine dependencies
-from a variety of sources, and the legacy SPI deployment remains transitional
-while the target-owned `nb-wrangler-images` build path is implemented.
+with its own specification and lock state. Root-image (`root_image`) curation and
+reinstall now use an isolated runtime prefix; chain-aware image-build input
+generation and the final image release path remain transitional. Existing
+standalone specs can still combine dependencies from a variety of sources, and
+the legacy SPI deployment remains transitional while the target-owned
+`nb-wrangler-images` build path is implemented.
 
 Our original bias for which packages to install with mamba can be summed up as:  (1) Python itself 
 (2) Python build tools (3) non-Python libraries and tools (4) uv/pip packages includeing the wrangler
@@ -34,6 +35,22 @@ and dependencies.
 `nb-wrangler` provides multiple methods for defining the base software environment. These are broadly
 divided into a **Simple Definition** for `pip`-centric projects and **Advanced Definitions** for
 projects requiring precise control over the Mamba environment.
+
+### Root-image curation isolation
+
+A spec with `root_image` keeps its published identity unchanged: a `python3`
+kernel maps to the mamba environment named `base`, and `out.mamba_spec.name` remains
+`base`. The runtime target is separate. nb-wrangler creates a dedicated temporary
+prefix, or uses a configured `NBW_MM` prefix only when it has no existing mamba
+state, and performs creation, installation, lock capture, and lock replay with
+prefix-based (`-p`) operations. It checks for the target's `conda-meta` directory
+instead of assuming that the legacy `base` alias exists. The caller's interactive
+base and legacy standalone name-based behavior are not changed.
+
+Temporary root targets do not register a kernel or unregister a caller's kernel.
+A non-temporary root reinstall can register the recorded kernel name explicitly;
+the final container build path remains a separate migration step. Runtime prefixes
+are not added to the spec, lock entries, or compiled environment definition.
 
 ### Method 1: Simple Definition (Implied Spec)
 

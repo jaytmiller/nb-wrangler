@@ -134,8 +134,27 @@ class WranglerWorkflowMixin:
             f"The resolved env vars for kernel '{self.resolved_environment_name}' are '{env_vars}'."
         )
         display_name = self.spec_manager.display_name or self.resolved_kname or ""
-        if not self.env_manager.register_environment(
-            self.resolved_environment_name, display_name, env_vars
+        root_target = getattr(self, "_root_target_active", False)
+        workflows = getattr(getattr(self, "config", None), "workflows", [])
+        if root_target and (
+            self.env_manager.target_is_temporary or "curation" in workflows
         ):
+            self.logger.info(
+                "Skipping root curation kernel registration; the final image "
+                "registration uses the recorded kernel name."
+            )
+            return True
+        if root_target:
+            result = self.env_manager.register_environment(
+                self.resolved_environment_name,
+                display_name,
+                env_vars,
+                kernel_name=self.resolved_kname,
+            )
+        else:
+            result = self.env_manager.register_environment(
+                self.resolved_environment_name, display_name, env_vars
+            )
+        if not result:
             return False
         return True

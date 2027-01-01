@@ -590,9 +590,11 @@ base:
   requirements, and `TARGET_PACKAGES`. It does not consume common/SPI inputs or
   referenced-base specs, outputs, or locks. Root-base and standalone transitional
   behavior remains unchanged.
-- **Build execution is still pending.** Chain-aware injection, curation,
-  base/mission image builds, and FROM-digest wiring remain follow-on work; the
-  preflight does not imply that those workflows are implemented end to end.
+- **Root curation is isolated; build execution is still pending.** Root-image
+  curation/reinstall uses a dedicated runtime prefix while retaining the
+  published `python3`/`base` identities. Chain-aware image-build input
+  generation, base/mission image builds, and FROM-digest wiring remain
+  follow-on work; the preflight does not imply those workflows are complete.
 
 Sample specs: `sample-specs/base-spec-demo.yaml` (root) and
 `sample-specs/mission-on-base-demo.yaml` (base-derived).

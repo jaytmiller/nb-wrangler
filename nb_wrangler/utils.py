@@ -168,6 +168,37 @@ def platform_subdir(system_name: str | None = None, machine: str | None = None) 
     return _CONDA_PLATFORM_SUBDIRS.get(key, "")
 
 
+def explicit_lock_package_details(package: object) -> dict[str, str] | None:
+    """Parse one conda explicit-lock URL into its package metadata.
+
+    Explicit locks contain package artifacts, not mamba status lines.  The
+    URL's parent directory records its platform (``noarch`` is also valid).
+    """
+    if not isinstance(package, str) or any(c.isspace() for c in package):
+        return None
+    parsed = urllib.parse.urlparse(package)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+    path = urllib.parse.unquote(parsed.path).rstrip("/")
+    filename = path.rsplit("/", 1)[-1]
+    match = re.match(r"^(.+)-([^-]+)-([^-]+)\.(?:conda|tar\.bz2)$", filename)
+    if not match or "/" not in path:
+        return None
+    return {
+        "name": match.group(1),
+        "version": match.group(2),
+        "platform": path.rsplit("/", 2)[-2],
+    }
+
+
+def valid_explicit_lock_package(package: object, platform: str | None = None) -> bool:
+    """Return whether *package* is a URL for the requested lock platform."""
+    details = explicit_lock_package_details(package)
+    if details is None:
+        return False
+    return platform is None or details["platform"] in {platform, "noarch"}
+
+
 # -------------------------------------------------------------------------
 
 

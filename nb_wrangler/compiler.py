@@ -113,9 +113,15 @@ class RequirementsCompiler(WranglerConfigurable, WranglerLoggable, WranglerEnvab
             if override_pip_versions_file
             else ""
         )
-        pip_command = re.sub(r"^pip$", r"uv pip ", str(self.config.pip_command))
+        isolated_root = self.env_manager.target_prefix is not None
+        pip_command = (
+            "uv pip"
+            if isolated_root
+            else re.sub(r"^pip$", r"uv pip ", str(self.config.pip_command))
+        )
+        python_arg = "" if isolated_root else f"--python {self.python_path}"
         cmd = (
-            f"{pip_command} compile --quiet --output-file {str(output_file)} --python {self.python_path}"
+            f"{pip_command} compile --quiet --output-file {str(output_file)} {python_arg}"
             + f" --universal {python_ver}"
             + " --no-header --annotate"
             + f" {overrides}"
@@ -136,6 +142,13 @@ class RequirementsCompiler(WranglerConfigurable, WranglerLoggable, WranglerEnvab
         override_pip_versions_file: str,
     ) -> bool:
         """Run classic pip compile command to resolve pip package constraints."""
+
+        if self.env_manager.target_prefix is not None:
+            # The target does not exist until the mamba layer is initialized.
+            # Use uv's versioned resolver without invoking the caller's Python.
+            return self._run_uv_compile(
+                output_file, requirements_files, override_pip_versions_file
+            )
 
         # Fix: Build args properly to avoid empty arguments
 

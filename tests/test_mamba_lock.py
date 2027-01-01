@@ -166,6 +166,32 @@ class TestEnvironmentLockMethods:
         assert em.capture_mamba_lock("testenv", "linux-64") == {}
         assert em.logger.error.called
 
+    def test_capture_rejects_status_lines_and_wrong_platform(
+        self, tmp_path, monkeypatch
+    ):
+        em = self._manager(tmp_path, monkeypatch)
+        output = (
+            "@EXPLICIT\n"
+            'List of packages in environment: "/caller/mm"\n'
+            + SAMPLE_PACKAGES[0]
+            + "\n"
+        )
+        em.wrangler_run = MagicMock(
+            return_value=CompletedProcess([], 0, stdout=output, stderr="")
+        )
+        assert em.capture_mamba_lock("testenv", "linux-64") == {}
+
+        em.wrangler_run.return_value = CompletedProcess(
+            [], 0, stdout=OTHER_LOCK["packages"][0] + "\n", stderr=""
+        )
+        assert em.capture_mamba_lock("testenv", "linux-64") == {}
+
+    def test_python_version_must_match_requested_version(self):
+        assert EnvironmentManager.lock_matches_python_version(SAMPLE_LOCK, "3.13")
+        assert EnvironmentManager.lock_matches_python_version(SAMPLE_LOCK, "3.13.2")
+        assert not EnvironmentManager.lock_matches_python_version(SAMPLE_LOCK, "3.12")
+        assert not EnvironmentManager.lock_matches_python_version(SAMPLE_LOCK, "3.13.3")
+
     def test_create_from_lock_renders_file_and_replays(self, tmp_path, monkeypatch):
         em = self._manager(tmp_path, monkeypatch)
         calls = []
@@ -223,7 +249,11 @@ def _fake_wrangler(tmp_path, **config_overrides):
     nw.env_manager.environment_exists.return_value = False
     nw.env_manager.environment_matches_lock.return_value = True
     nw.env_manager.lock_covers_spec.side_effect = EnvironmentManager.lock_covers_spec
+    nw.env_manager.lock_matches_python_version.side_effect = (
+        EnvironmentManager.lock_matches_python_version
+    )
     nw.spec_manager = MagicMock()
+    nw.spec_manager.get_output_data.return_value = None
     nw.spec_manager.header = {}
     nw.spec_manager.image_name = "test-image"
     nw.compiled_kernel_name = "testenv"
@@ -425,6 +455,31 @@ class TestManageMambaLockStep:
         nw.env_manager.capture_mamba_lock.assert_called_once_with(
             "mission-env", "linux-64"
         )
+
+    def test_capture_rejects_python_version_mismatch(self, tmp_path, monkeypatch):
+        nw = _fake_wrangler(tmp_path, env_lock=True)
+        nw.spec_manager.header["python_version"] = "3.12"
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("linux-64")
+        )
+        nw.env_manager.capture_mamba_lock.return_value = copy.deepcopy(SAMPLE_LOCK)
+
+        assert nw._manage_mamba_lock() is False
+        nw.spec_manager.revise_and_save.assert_not_called()
+
+    def test_capture_rejects_incomplete_package_coverage(self, tmp_path, monkeypatch):
+        nw = _fake_wrangler(tmp_path, env_lock=True)
+        monkeypatch.setattr(
+            "nb_wrangler.wrangler.utils.platform_subdir", _platform_subdir("linux-64")
+        )
+        nw.spec_manager.get_output_data.side_effect = lambda key, default=None: {
+            "mamba_spec": "dependencies:\n  - python=3.13\n  - numpy=1.26\n",
+            "mamba_locks": [],
+        }.get(key, default)
+        nw.env_manager.capture_mamba_lock.return_value = copy.deepcopy(SAMPLE_LOCK)
+
+        assert nw._manage_mamba_lock() is False
+        nw.spec_manager.revise_and_save.assert_not_called()
 
 
 class TestProductionLockPreflight:

@@ -2,6 +2,7 @@
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 from collections.abc import Callable
 import copy
@@ -71,25 +72,27 @@ def locked_platforms(locks: list) -> list:
     )
 
 
+def valid_lock_packages(packages: object, platform: str | None) -> bool:
+    """Return whether a package list is nonempty, unique, and URL-valid."""
+    if not isinstance(packages, list) or not packages:
+        return False
+    if not all(
+        utils.valid_explicit_lock_package(package, platform) for package in packages
+    ):
+        return False
+    return len(packages) == len(set(packages))
+
+
 def valid_lock_entry(entry: object) -> bool:
     """Return whether one recorded lock has the complete explicit-lock shape."""
-    if not isinstance(entry, dict) or set(entry) != {
-        "platform",
-        "locked",
-        "packages",
-    }:
+    if not isinstance(entry, dict) or set(entry) != {"platform", "locked", "packages"}:
         return False
-    packages = entry.get("packages")
-    return (
-        isinstance(entry.get("platform"), str)
-        and bool(entry["platform"])
-        and isinstance(entry.get("locked"), str)
-        and bool(entry["locked"])
-        and isinstance(packages, list)
-        and bool(packages)
-        and all(isinstance(package, str) and package for package in packages)
-        and len(packages) == len(set(packages))
-    )
+    platform = entry.get("platform")
+    if not isinstance(platform, str) or not platform:
+        return False
+    if not isinstance(entry.get("locked"), str) or not entry["locked"]:
+        return False
+    return valid_lock_packages(entry.get("packages"), platform)
 
 
 def valid_lock_list(locks: object) -> bool:
@@ -153,6 +156,9 @@ class NotebookWrangler(
         self.compiler = RequirementsCompiler(
             spec_manager=self.spec_manager, repo_manager=self.repo_manager
         )
+        self._root_target_tempdir: tempfile.TemporaryDirectory | None = None
+        self._root_target_active = False
+        self._configure_root_environment()
         self.injector = get_injector(self.repo_manager, self.spec_manager)
         self.data_wrangler = DataWrangler(
             self.spec_manager, self.pantry, self.repo_manager, self.env_manager
@@ -164,6 +170,29 @@ class NotebookWrangler(
         # Create output directories
         self.config.output_dir.mkdir(parents=True, exist_ok=True)
         self.config.repos_dir.mkdir(parents=True, exist_ok=True)
+
+    def _root_target_root(self) -> tuple[Path, bool]:
+        """Choose a dedicated root prefix, never an existing caller root."""
+        configured = os.environ.get("NBW_MM")
+        if configured:
+            candidate = Path(configured).absolute()
+            state_dirs = ("conda-meta", "envs", "pkgs")
+            if not any((candidate / name).exists() for name in state_dirs):
+                return candidate, False
+        temporary = tempfile.TemporaryDirectory(prefix="nbw-root-")
+        self._root_target_tempdir = temporary
+        return Path(temporary.name), True
+
+    def _configure_root_environment(self) -> None:
+        """Route root-image operations through an internal target prefix."""
+        if not self.spec_manager.root_image:
+            return
+        root, temporary = self._root_target_root()
+        prefix = root / "envs" / "base"
+        for manager in (self.env_manager, self.compiler.env_manager):
+            manager.set_target_prefix(prefix, root=root, temporary=temporary)
+        self._root_target_active = True
+        self.logger.debug(f"Root environment target prefix: {prefix}")
 
     @property
     def deployment_name(self):
@@ -1094,6 +1123,36 @@ class NotebookWrangler(
             return False
         return self._copy_spec_to_env()
 
+    def _captured_locks_match_python(self, locks: list) -> bool:
+        """Check captured locks against the spec's requested Python version."""
+        expected = self.spec_manager.header.get("python_version")
+        if all(
+            self.env_manager.lock_matches_python_version(entry, expected)
+            for entry in locks
+        ):
+            return True
+        self.logger.error(
+            f"Refusing to save a mamba lock with Python version incompatible with "
+            f"{expected or 'the compiled specification'}."
+        )
+        return False
+
+    def _validate_captured_locks(self, locks: list) -> bool:
+        """Validate a complete lock set before it is saved to the spec."""
+        if not valid_lock_list(locks):
+            self.logger.error(
+                "Refusing to save malformed, duplicate, or non-URL mamba locks."
+            )
+            return False
+        mamba_spec = self.spec_manager.get_output_data("mamba_spec", "")
+        if isinstance(mamba_spec, str) and mamba_spec:
+            if not self._production_lock_coverage(locks, mamba_spec):
+                self.logger.error(
+                    "Refusing to save a mamba lock that does not cover out.mamba_spec."
+                )
+                return False
+        return self._captured_locks_match_python(locks)
+
     def _manage_mamba_lock(self) -> bool:
         """Manage ``out.mamba_locks`` for the current platform.
 
@@ -1122,6 +1181,8 @@ class NotebookWrangler(
             )
         existing = self.spec_manager.get_output_data("mamba_locks") or []
         locks = lock_entry_replaced(existing, lock_entry)
+        if not self._validate_captured_locks(locks):
+            return False
         self.logger.info(
             f"Recorded mamba lock for platform '{subdir}' "
             f"({len(lock_entry['packages'])} package locks)."
@@ -1306,7 +1367,9 @@ class NotebookWrangler(
         if not self.resolved_environment_name:
             return self.logger.warning("No kernel name found to delete. Skipping.")
 
-        if is_base_env_name(self.resolved_environment_name):
+        if is_base_env_name(self.resolved_environment_name) and not getattr(
+            self, "_root_target_active", False
+        ):
             return self.logger.warning(
                 "Skipping base environment deletion and de-registration."
             )
@@ -1314,7 +1377,7 @@ class NotebookWrangler(
         # unregister_environment is tolerant of a missing kernel spec (it warns and
         # returns True on "not found"), so this branch now only fires for genuine
         # uninstall failures rather than benign reset/cleanup cases.
-        if not self.env_manager.unregister_environment(self.resolved_environment_name):
+        if not self._unregister_environment():
             self.logger.warning(
                 f"Failed to unregister environment {self.resolved_environment_name}. This can be normal if it was never registered."
             )
@@ -1378,7 +1441,17 @@ class NotebookWrangler(
         """Unregister the target environment from Jupyter."""
         if not self.resolved_environment_name:
             return self.logger.error("No environment name found to unregister.")
-        return self.env_manager.unregister_environment(self.resolved_environment_name)
+        root_target = getattr(self, "_root_target_active", False)
+        workflows = getattr(getattr(self, "config", None), "workflows", [])
+        if root_target and (
+            self.env_manager.target_is_temporary or "curation" in workflows
+        ):
+            self.logger.info("Skipping root curation kernel unregistration.")
+            return True
+        kernel_name = (
+            self.resolved_kname if root_target else self.resolved_environment_name
+        )
+        return self.env_manager.unregister_environment(kernel_name)
 
     def _spi_inject_reqs(self) -> bool:
         """Populat the local SPI clone with requirements and info from the spec."""

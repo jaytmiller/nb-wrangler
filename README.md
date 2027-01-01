@@ -52,8 +52,9 @@ spec into the classic [science-platform-images](https://github.com/spacetelescop
 (SPI) repository layout as a transitional path for older build processes. The
 `root_image` and `base` chain fields provide schema validation, production
 provenance preflight, strict production lock replay, mission compiler input
-separation, and explicit environment-name resolution with separate compiled
-kernel/environment names. Chain-aware injection and image builds remain pending.
+separation, explicit environment-name resolution with separate compiled
+kernel/environment names, and isolated root-image curation/reinstall prefixes.
+Chain-aware build-input generation, injection, and image builds remain pending.
 
 Two other points are worthy of note:
 
